@@ -101,6 +101,7 @@ entries today: every code below is covered.
 | 17 | | [`Paused`](#17-paused) | |
 | 18 | | [`LedgerTooOld`](#18-ledgertooold) | |
 | 19 | | [`NoReportToRetract`](#19-noreporttoretract) | |
+| 20 | | [`CoverageAboveCeiling`](#20-coverageaboveceiling) | |
 
 ## RegistryError
 
@@ -361,6 +362,18 @@ when several apply the caller sees the first:
   reporter address, even when another reporter has a report at that tier.
 - **Remedy:** Sign with the address that posted the report, and confirm the
   report still exists at the reporter's current tier.
+
+### 20 `CoverageAboveCeiling`
+
+- **Raised by:** `post_reserve(reporter, sac, amount, as_of, doc_hash, doc_uri)`.
+- **Cause:** the posted reserves would give the asset more coverage than the
+  ledger admin's `max_coverage_bps` ceiling allows (for example 201% against a
+  200% ceiling). The figure is refused so a typo or an inflated claim cannot
+  be published as a misleading super-overcollateralisation number. A supply
+  snapshot must exist for this check; without one there is no ratio to judge.
+- **Remedy:** Recheck the amount and its smallest-unit scaling, or ask the
+  ledger admin to raise `max_coverage_bps`. The current ceiling is readable
+  with `max_coverage_bps()`; the default is `MAX_PLAUSIBLE_BPS` (10,000%).
 
 ## VaultError
 

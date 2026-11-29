@@ -296,6 +296,7 @@ Records what was said, and answers coverage questions.
 | `Registry` | instance | `Address` |
 | `PendingUpgrade` | instance | `PendingUpgrade` |
 | `TtlGrace` | instance | `u32` (ledger count; default 0) |
+| `MaxCoverageBps` | instance | `u32` (basis points; absent means `MAX_PLAUSIBLE_BPS = 1_000_000`) |
 | `Paused` | instance | `bool` (absent means not paused) |
 | `Asset(Address)` | persistent | `AssetRecord` |
 | `Supply(Address)` | persistent | `SupplySnapshot` (latest only) |
@@ -346,7 +347,7 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | `list_asset(sac: Address)` | none (permissionless) | `AssetRecord` | `NotAStellarAsset`, `AlreadyListed` | `asset_listed {sac} code, issuer` |
 | `batch_delist(assets: Vec<Address>)` | admin | `()` | — | `asset_delisted {sac}` for each listed asset removed |
 | `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `FutureLedger`, `StaleLedger`, `LedgerTooOld` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
-| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `ImplausibleAmount`, `TooManyReporters` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
+| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `ImplausibleAmount`, `CoverageAboveCeiling`, `TooManyReporters` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
 | `retract_reserve(reporter: Address, sac: Address)` | reporter | `()` | `AssetNotListed`, `NotReporter`, `NoReportToRetract` | `reserve_retracted {sac, tier} reporter, as_of` |
 | `get_asset(sac)` | — | `Option<AssetRecord>` | — | — |
 | `get_supply(sac)` | — | `Option<SupplySnapshot>` | — | — |
@@ -363,6 +364,8 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | `is_covered(sac, min_bps: u32, max_age: u64, min_tier: Tier)` | — | `CoverageStatus` | — | — |
 | `set_ttl_grace(admin: Address, grace_ledgers: u32)` | admin | `()` | — | `ttl_grace_updated grace_ledgers` |
 | `ttl_grace()` | — | `u32` | — | — |
+| `set_max_coverage_bps(max_coverage_bps: u32)` | admin | `()` | — | `max_coverage_bps_updated max_coverage_bps` |
+| `max_coverage_bps()` | — | `u32` | — | — |
 | `is_covered(sac, min_bps: u32, max_age: u64, min_tier: Tier)` | — | `bool` | `Paused` | — |
 | `is_covered_at(sac, min_bps: u32, max_age: u64, min_tier: Tier, as_of_ledger: u32)` | — | `bool` | `FutureLedger`, `Paused` | — |
 | `coverage_status(sac, min_bps: u32, max_age: u64, min_tier: Tier)` | — | `CoverageStatus` | — | — |
@@ -410,6 +413,12 @@ Rules:
   `FutureTimestamp`, `StaleReport`, `ImplausibleAmount`) are not covered,
   so `Ok(())` means the reporter may post to the asset, not that any given
   figure will be accepted.
+- `post_reserve` refuses a figure whose coverage would exceed the admin-set
+  `max_coverage_bps` ceiling with `CoverageAboveCeiling`, after the
+  plausibility window check. The default ceiling is `MAX_PLAUSIBLE_BPS`, so an
+  unconfigured ledger accepts anything the window allows. Lowering the
+  ceiling changes no stored figure; it only governs new reports. Ceilings
+  cannot make a report valid where `ImplausibleAmount` already refuses it.
 - `retract_reserve` resolves the reporter's tier exactly as `post_reserve`
   does, then removes only that reporter's stored report at that tier. If no
   such report exists, it fails with `NoReportToRetract`. Retraction frees the
@@ -520,7 +529,7 @@ Errors (`LedgerError`): `NotAStellarAsset = 1`, `AlreadyListed = 2`,
 `FutureTimestamp = 9`, `StaleReport = 10`, `InvalidUri = 11`,
 `ImplausibleAmount = 12`, `TooManyReporters = 13`, `UpgradeNotProposed = 14`,
 `UpgradeDelayNotElapsed = 15`, `SelfAlias = 16`, `Paused = 17`,
-`LedgerTooOld = 18`, `NoReportToRetract = 19`.
+`LedgerTooOld = 18`, `NoReportToRetract = 19`, `CoverageAboveCeiling = 20`.
 Causes, remedies and the order they are checked in: [ERRORS.md](ERRORS.md#ledgererror).
 
 ### Emergency pause

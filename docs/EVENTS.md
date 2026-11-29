@@ -166,6 +166,19 @@ watcher sees the admin asserting the state either way.
 
 Raised by `unpause()` after the flag is cleared.
 
+### `max_coverage_bps_updated`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `max_coverage_bps_updated` | `Symbol` |
+| data | `max_coverage_bps` | `u32` |
+
+Raised by `set_max_coverage_bps` after the ceiling is stored. New
+`post_reserve` calls above it fail with `CoverageAboveCeiling`; figures stored
+before the change are not touched. Absent configuration means
+`MAX_PLAUSIBLE_BPS` (1,000,000 bps), the same ceiling the plausibility check
+uses.
+
 ### `native_supply_enabled`
 
 | | Name | Type |
