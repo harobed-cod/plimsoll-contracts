@@ -584,6 +584,8 @@ fn duplicate_dispute_and_post_rejection_and_expired_holding_period_fail() {
         Err(Ok(RegistryError::HoldingPeriodElapsed.into()))
     );
 }
+
+#[test]
 fn register_and_confirm_reporter_activates_within_window() {
     let (env, admin, client) = setup();
     env.ledger().set_sequence_number(100);
@@ -674,6 +676,9 @@ fn cleanup_expired_registration_removes_expired_entry_and_emits_event() {
     assert_eq!(env.events().all().events().len(), 1);
     // Second cleanup is a no-op.
     assert!(!client.cleanup_expired_registration(&who));
+}
+
+#[test]
 fn execute_upgrade_without_proposal_fails() {
     let (_env, _admin, client) = setup();
     let res = client.try_execute_upgrade();
@@ -846,4 +851,36 @@ fn reporter_name_leaves_the_existing_entry_unchanged_and_is_removed_on_revoke() 
     // Re-adding the reporter does not bring the old name back.
     client.set_reporter(&who, &Role::Auditor, &String::from_str(&env, "Acme Audit"));
     assert_eq!(client.get_reporter_name(&who), None);
+}
+
+#[test]
+fn update_reporter_tags_rejects_more_than_five_tags() {
+    let (env, _admin, client) = setup();
+    let who = registered(&env, &client);
+    let tags = soroban_sdk::vec![
+        &env,
+        Symbol::new(&env, "one"),
+        Symbol::new(&env, "two"),
+        Symbol::new(&env, "three"),
+        Symbol::new(&env, "four"),
+        Symbol::new(&env, "five"),
+        Symbol::new(&env, "six"),
+    ];
+    assert_eq!(
+        client.try_update_reporter_tags(&who, &tags),
+        Err(Ok(RegistryError::TooManyTags.into()))
+    );
+    assert!(client.get_reporter_tags(&who).is_empty());
+}
+
+#[test]
+fn record_report_outcome_rejects_an_untrusted_ledger() {
+    let (env, _admin, client) = setup();
+    let who = registered(&env, &client);
+    let untrusted = Address::generate(&env);
+    assert_eq!(
+        client.try_record_report_outcome(&untrusted, &who, &true),
+        Err(Ok(RegistryError::UntrustedLedger.into()))
+    );
+    assert_eq!(client.get_reporter_score(&who), 0);
 }

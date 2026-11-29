@@ -4,8 +4,8 @@
 #![no_std]
 
 use plimsoll_types::{
-    CoverageLedgerClient, CoverageStatus, Tier, INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD,
-    PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
+    CoverageLedgerClient, Tier, INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD, PERSISTENT_EXTEND_TO,
+    PERSISTENT_THRESHOLD,
 };
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
@@ -29,10 +29,7 @@ enum DataKey {
     Admin,
     Config,
     Balance(Address),
-    Admin,
     PendingAdmin,
-    PendingAdmin,
-    Admin,
     WithdrawalDelay,
     PendingWithdrawal(Address),
 }
@@ -52,9 +49,9 @@ pub enum VaultError {
     NotCovered = 2,
     InsufficientBalance = 3,
     NoPendingAdmin = 4,
-    InvalidDelay = 4,
     NoPendingWithdrawal = 5,
     WithdrawalDelayNotElapsed = 6,
+    InvalidDelay = 7,
 }
 
 #[contractevent]
@@ -109,9 +106,6 @@ pub struct VaultAdminTransferred {
     pub new_admin: Address,
 }
 
-    pub new_admin: Address,
-}
-
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThresholdsUpdated {
@@ -157,7 +151,7 @@ fn is_open(env: &Env, cfg: &VaultConfig) -> bool {
         &cfg.min_bps,
         &cfg.max_age,
         &cfg.min_tier,
-    ) == CoverageStatus::Covered
+    )
 }
 
 fn balance_of(env: &Env, who: &Address) -> i128 {
@@ -211,7 +205,6 @@ impl CoveredVault {
         min_bps: u32,
         max_age: u64,
         min_tier: Tier,
-        admin: Address,
     ) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
@@ -226,7 +219,7 @@ impl CoveredVault {
             min_tier,
         };
         env.storage().instance().set(&DataKey::Config, &cfg);
-        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Admin, &cfg.admin);
         bump_instance(&env);
     }
 
@@ -249,10 +242,10 @@ impl CoveredVault {
         let mut cfg = config(&env);
         let old_min_bps = cfg.min_bps;
         let old_max_age = cfg.max_age;
-        let old_min_tier = cfg.min_tier.clone();
+        let old_min_tier = cfg.min_tier;
         cfg.min_bps = min_bps;
         cfg.max_age = max_age;
-        cfg.min_tier = min_tier.clone();
+        cfg.min_tier = min_tier;
         env.storage().instance().set(&DataKey::Config, &cfg);
         env.storage()
             .instance()
@@ -428,12 +421,8 @@ impl CoveredVault {
         is_open(&env, &config(&env))
     }
 
-    pub fn admin(env: Env) -> Address {
-        admin(&env)
-    }
-
     pub fn pending_admin(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::PendingAdmin)
+        pending_admin(&env)
     }
 
     /// Propose a new admin for the vault's two-step admin transfer.
@@ -448,14 +437,14 @@ impl CoveredVault {
 
     /// Accept a pending admin proposal, transferring admin control.
     pub fn accept_admin(env: Env) {
-        let new_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingAdmin)
+        let new_admin: Address = pending_admin(&env)
             .unwrap_or_else(|| panic_with_error!(&env, VaultError::NoPendingAdmin));
         new_admin.require_auth();
         let old_admin = admin(&env);
         env.storage().instance().set(&DataKey::Admin, &new_admin);
+        let mut cfg = config(&env);
+        cfg.admin = new_admin.clone();
+        env.storage().instance().set(&DataKey::Config, &cfg);
         env.storage().instance().remove(&DataKey::PendingAdmin);
         bump_instance(&env);
         VaultAdminTransferred {
@@ -463,41 +452,6 @@ impl CoveredVault {
             new_admin,
         }
         .publish(&env);
-        config(&env).admin
-    }
-
-    /// Propose a new vault admin. A new proposal replaces any pending one.
-    pub fn propose_vault_admin(env: Env, new_admin: Address) {
-        config(&env).admin.require_auth();
-        env.storage()
-            .instance()
-            .set(&DataKey::PendingAdmin, &new_admin);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
-        VaultAdminProposed { new_admin }.publish(&env);
-    }
-
-    /// Accept a pending admin proposal. Must be called by the proposed admin.
-    pub fn accept_vault_admin(env: Env) {
-        let new_admin = match pending_admin(&env) {
-            Some(new_admin) => new_admin,
-            None => panic_with_error!(&env, VaultError::NoPendingAdmin),
-        };
-        new_admin.require_auth();
-        let mut cfg = config(&env);
-        cfg.admin = new_admin.clone();
-        env.storage().instance().set(&DataKey::Config, &cfg);
-        env.storage().instance().remove(&DataKey::PendingAdmin);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
-        VaultAdminTransferred { new_admin }.publish(&env);
-    }
-
-    /// The pending admin proposal, if any.
-    pub fn pending_vault_admin(env: Env) -> Option<Address> {
-        pending_admin(&env)
     }
 }
 

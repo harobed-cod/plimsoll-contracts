@@ -833,29 +833,24 @@ fn is_covered_checks_ratio_age_and_tier() {
         &uri(&f.env),
     );
     let day = 86_400;
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &day, &Tier::Transcribed),
-        CoverageStatus::Covered
-    );
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_001, &day, &Tier::Transcribed),
-        CoverageStatus::Uncovered
-    );
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &day, &Tier::AuditorSigned),
-        CoverageStatus::Uncovered
-    );
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &day, &Tier::Transcribed));
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_001, &day, &Tier::Transcribed));
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &day, &Tier::AuditorSigned));
 
     // Two days later both inputs are stale (no grace set → Uncovered).
     f.env.ledger().set_timestamp(T0 + 2 * day);
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &day, &Tier::Transcribed),
-        CoverageStatus::Uncovered
-    );
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &(3 * day), &Tier::Transcribed),
-        CoverageStatus::Covered
-    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &day, &Tier::Transcribed));
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &(3 * day), &Tier::Transcribed));
 }
 
 /// is_covered uses `bps >= min_bps` (inclusive boundary).
@@ -965,10 +960,9 @@ fn is_covered_exact_bps_boundary_is_inclusive() {
 #[test]
 fn is_covered_false_for_unlisted() {
     let f = setup();
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &0, &u64::MAX, &Tier::Transcribed),
-        CoverageStatus::Uncovered
-    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &0, &u64::MAX, &Tier::Transcribed));
 }
 
 #[test]
@@ -985,42 +979,38 @@ fn is_covered_stale_within_grace_window() {
         &uri(&f.env),
     );
     // Set a 1-day grace window (17_280 ledgers × 5 s = 86_400 s).
-    f.ledger.set_ttl_grace(&f.admin, &17_280u32);
+    f.ledger.set_ttl_grace(&17_280u32);
 
     let day = 86_400u64;
     // Exactly at max_age → still Covered.
     f.env.ledger().set_timestamp(T0 + day);
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &day, &Tier::Transcribed),
-        CoverageStatus::Covered
-    );
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &day, &Tier::Transcribed));
     // One second past max_age, within grace → Stale.
     f.env.ledger().set_timestamp(T0 + day + 1);
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &day, &Tier::Transcribed),
-        CoverageStatus::Stale
-    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &day, &Tier::Transcribed));
     // Exactly at max_age + grace_secs → still Stale.
     f.env.ledger().set_timestamp(T0 + 2 * day);
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &day, &Tier::Transcribed),
-        CoverageStatus::Stale
-    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &day, &Tier::Transcribed));
     // One second beyond grace → Uncovered.
     f.env.ledger().set_timestamp(T0 + 2 * day + 1);
-    assert_eq!(
-        f.ledger.is_covered(&f.sac, &10_000, &day, &Tier::Transcribed),
-        CoverageStatus::Uncovered
-    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &day, &Tier::Transcribed));
 }
 
 #[test]
 fn set_ttl_grace_stores_and_ttl_grace_reads_back() {
     let f = setup();
     assert_eq!(f.ledger.ttl_grace(), 0);
-    f.ledger.set_ttl_grace(&f.admin, &1_000u32);
+    f.ledger.set_ttl_grace(&1_000u32);
     assert_eq!(f.ledger.ttl_grace(), 1_000);
-    f.ledger.set_ttl_grace(&f.admin, &0u32);
+    f.ledger.set_ttl_grace(&0u32);
     assert_eq!(f.ledger.ttl_grace(), 0);
 }
 
@@ -1556,11 +1546,9 @@ fn a_legacy_report_is_read_before_migration() {
     assert_eq!(f.ledger.get_reports(&f.sac).len(), 1);
     let c = f.ledger.coverage(&f.sac, &Tier::AuditorSigned).unwrap();
     assert_eq!(c.bps, 10_100);
-    assert_eq!(
-        f.ledger
-            .is_covered(&f.sac, &10_000, &86_400, &Tier::AuditorSigned),
-        CoverageStatus::Covered
-    );
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &86_400, &Tier::AuditorSigned));
 }
 
 #[test]
@@ -1632,19 +1620,15 @@ fn revoking_the_auditor_drops_its_report_at_every_tier() {
     f.registry.revoke(&f.auditor);
 
     assert_eq!(f.ledger.coverage(&f.sac, &Tier::AuditorSigned), None);
-    assert_eq!(
-        f.ledger
-            .is_covered(&f.sac, &10_000, &DAY, &Tier::AuditorSigned),
-        CoverageStatus::Uncovered
-    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &DAY, &Tier::AuditorSigned));
     // Weaker floors are still met by the reports that count.
     let issuer = f.ledger.coverage(&f.sac, &Tier::IssuerSigned).unwrap();
     assert_eq!(issuer.tier, Tier::IssuerSigned);
-    assert_eq!(
-        f.ledger
-            .is_covered(&f.sac, &10_000, &DAY, &Tier::IssuerSigned),
-        CoverageStatus::Covered
-    );
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &DAY, &Tier::IssuerSigned));
     let any = f.ledger.coverage(&f.sac, &Tier::Transcribed).unwrap();
     assert_eq!(any.tier, Tier::Transcribed);
 
@@ -1687,18 +1671,14 @@ fn a_revoked_transcribers_bad_figure_stops_satisfying_is_covered() {
     post(&f, &f.issuer, 80 * UNIT, T0 - 1_000);
     // A bad actor posts a fresher, flattering figure.
     post(&f, &f.transcriber, 120 * UNIT, T0);
-    assert_eq!(
-        f.ledger
-            .is_covered(&f.sac, &10_000, &DAY, &Tier::Transcribed),
-        CoverageStatus::Covered
-    );
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &DAY, &Tier::Transcribed));
     f.registry.revoke(&f.transcriber);
     // Immediately, with no action on the ledger.
-    assert_eq!(
-        f.ledger
-            .is_covered(&f.sac, &10_000, &DAY, &Tier::Transcribed),
-        CoverageStatus::Uncovered
-    );
+    assert!(!f
+        .ledger
+        .is_covered(&f.sac, &10_000, &DAY, &Tier::Transcribed));
     assert_eq!(
         f.ledger.coverage(&f.sac, &Tier::Transcribed).unwrap().bps,
         8_000
@@ -1723,10 +1703,7 @@ fn issuer_signed_reports_are_unaffected_by_the_registry() {
     for min_tier in [Tier::Transcribed, Tier::IssuerSigned] {
         let c = f.ledger.coverage(&f.sac, &min_tier).unwrap();
         assert_eq!(c.tier, Tier::IssuerSigned);
-        assert_eq!(
-            f.ledger.is_covered(&f.sac, &10_000, &DAY, &min_tier),
-            CoverageStatus::Covered
-        );
+        assert!(f.ledger.is_covered(&f.sac, &10_000, &DAY, &min_tier));
     }
     assert_eq!(f.ledger.coverage(&f.sac, &Tier::AuditorSigned), None);
     let reports = f.ledger.get_reports(&f.sac);
@@ -1780,11 +1757,9 @@ fn reinstating_a_reporter_restores_its_report() {
         &Role::Auditor,
         &String::from_str(&f.env, "Acme Audit"),
     );
-    assert_eq!(
-        f.ledger
-            .is_covered(&f.sac, &10_000, &DAY, &Tier::AuditorSigned),
-        CoverageStatus::Covered
-    );
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &DAY, &Tier::AuditorSigned));
 }
 
 #[test]
@@ -2980,6 +2955,9 @@ fn batch_delist_requires_admin_auth() {
         .try_batch_delist(&soroban_sdk::vec![&f.env, f.sac.clone()]);
     assert!(res.is_err());
     assert!(f.ledger.get_asset(&f.sac).is_some());
+}
+
+#[test]
 fn pending_reporter_cannot_post_reserve_until_confirmed() {
     let f = listed();
     let candidate = Address::generate(&f.env);
@@ -3063,6 +3041,8 @@ fn stress_test_ttl_bump_across_100_sequential_operations() {
             .ledger
             .is_covered(&f.sac, &10_000, &3_600, &Tier::AuditorSigned));
     }
+}
+
 fn try_post_now(f: &Fixture, who: &Address) -> Result<(), LedgerError> {
     match f
         .ledger
@@ -3526,5 +3506,98 @@ fn historical_coverage_bps_is_per_asset() {
     assert_eq!(
         f.ledger.historical_coverage_bps(&other, &u32::MAX, &1_000),
         None
+    );
+}
+
+// ---- max coverage ceiling (#129) ------------------------------------------
+
+#[test]
+fn max_coverage_bps_defaults_to_the_plausibility_ceiling() {
+    let f = setup();
+    assert_eq!(f.ledger.max_coverage_bps(), MAX_PLAUSIBLE_BPS);
+}
+
+#[test]
+fn set_max_coverage_bps_stores_the_ceiling_and_emits_event() {
+    let f = listed();
+    f.ledger.set_max_coverage_bps(&20_000u32);
+    // Read the event before any other contract call: the host keeps only the
+    // most recent invocation's events.
+    let (topics, data) = last_ledger_event(&f);
+    assert_eq!(f.ledger.max_coverage_bps(), 20_000);
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&f.env, "max_coverage_bps_updated"),).into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+    let expected_data = Map::from_array(
+        &f.env,
+        [(
+            Symbol::new(&f.env, "max_coverage_bps"),
+            20_000u32.into_val(&f.env),
+        )],
+    );
+    assert_eq!(data, expected_data);
+}
+
+#[test]
+fn set_max_coverage_bps_requires_admin_auth() {
+    let f = listed();
+    let non_admin = Address::generate(&f.env);
+    authorise_only(
+        &f,
+        &[(
+            &non_admin,
+            "set_max_coverage_bps",
+            (20_000u32,).into_val(&f.env),
+        )],
+    );
+    let res = f.ledger.try_set_max_coverage_bps(&20_000u32);
+    assert!(res.is_err());
+    assert_eq!(f.ledger.max_coverage_bps(), MAX_PLAUSIBLE_BPS);
+}
+
+#[test]
+fn post_reserve_above_the_ceiling_is_rejected() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    f.ledger.set_max_coverage_bps(&20_000u32);
+
+    let res = f.ledger.try_post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(201 * UNIT),
+        &T0,
+        &hash(&f.env, 4),
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::CoverageAboveCeiling.into())));
+    assert_eq!(f.ledger.get_report(&f.sac, &Tier::IssuerSigned), None);
+}
+
+#[test]
+fn post_reserve_at_the_ceiling_is_accepted() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    f.ledger.set_max_coverage_bps(&20_000u32);
+
+    assert_eq!(post(&f, &f.issuer, 200 * UNIT, T0), Tier::IssuerSigned);
+    assert_eq!(
+        f.ledger.coverage(&f.sac, &Tier::Transcribed).unwrap().bps,
+        20_000
+    );
+}
+
+#[test]
+fn lowering_the_ceiling_leaves_stored_reports_alone() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.issuer, 150 * UNIT, T0);
+
+    f.ledger.set_max_coverage_bps(&12_000u32);
+    assert_eq!(
+        f.ledger
+            .get_report(&f.sac, &Tier::IssuerSigned)
+            .unwrap()
+            .amount,
+        150 * UNIT
     );
 }

@@ -4,10 +4,6 @@
 #![no_std]
 
 use plimsoll_types::{
-    coverage_bps, AssetRecord, Coverage, CoverageStatus, PendingUpgrade, RegistryClient,
-    ReserveReport, Role, SupplySnapshot, Tier, INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD,
-    MAX_PLAUSIBLE_BPS, MIN_PLAUSIBLE_BPS, PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
-    UPGRADE_DELAY_LEDGERS,
     coverage_bps, AssetRecord, Coverage, CoverageStatus, CoveredInfo, PendingUpgrade,
     RegistryClient, ReserveReport, Role, StaleInfo, SupplySnapshot, SupplyTokenClient, Tier,
     INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD, MAX_PLAUSIBLE_BPS, MIN_PLAUSIBLE_BPS,
@@ -41,6 +37,10 @@ pub const MAX_ALL_REPORTS: u32 = 20;
 /// for [`CoverageLedger::get_all_reports`] to treat a report as non-expired.
 pub const MAX_REPORT_AGE_SECS: u64 = 90 * 86_400;
 
+/// Ceiling on claimed coverage until the admin sets one. Equal to the
+/// plausibility ceiling, so an unconfigured ledger behaves as before.
+pub const DEFAULT_MAX_COVERAGE_BPS: u32 = MAX_PLAUSIBLE_BPS;
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -66,6 +66,9 @@ enum DataKey {
     Assets,
     SupplyPostedLedger(Address),
     ReportPostedLedger(Address, Tier, Address),
+    /// Admin-set ceiling on the coverage a reserve report may claim.
+    /// Absent means `DEFAULT_MAX_COVERAGE_BPS`.
+    MaxCoverageBps,
 }
 
 #[contracterror]
@@ -91,6 +94,7 @@ pub enum LedgerError {
     Paused = 17,
     LedgerTooOld = 18,
     NoReportToRetract = 19,
+    CoverageAboveCeiling = 20,
 }
 
 #[contractevent]
@@ -198,6 +202,16 @@ pub struct UpgradeCancelled {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TtlGraceUpdated {
     pub grace_ledgers: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxCoverageBpsUpdated {
+    pub max_coverage_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssetAliased {
     #[topic]
     pub old: Address,
@@ -237,6 +251,14 @@ fn paused_flag(env: &Env) -> bool {
         .instance()
         .get(&DataKey::Paused)
         .unwrap_or(false)
+}
+
+/// The ceiling a new report's coverage must not exceed.
+fn max_coverage_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxCoverageBps)
+        .unwrap_or(DEFAULT_MAX_COVERAGE_BPS)
 }
 
 /// Stop a write at the door while the incident switch is on. Checked after
@@ -825,6 +847,13 @@ impl CoverageLedger {
                     if !(MIN_PLAUSIBLE_BPS..=MAX_PLAUSIBLE_BPS).contains(&bps) {
                         panic_with_error!(&env, LedgerError::ImplausibleAmount);
                     }
+                    // The admin may tighten the plausibility ceiling to what
+                    // this asset class can honestly claim. A figure above it
+                    // is refused rather than published as a misleading
+                    // super-overcollateralisation number.
+                    if bps > max_coverage_bps(&env) {
+                        panic_with_error!(&env, LedgerError::CoverageAboveCeiling);
+                    }
                 }
             }
         }
@@ -1205,12 +1234,6 @@ impl CoverageLedger {
         })
     }
 
-    /// Returns `Covered` when both the supply snapshot and the chosen report
-    /// are at most `max_age` seconds old and coverage meets `min_bps`.
-    /// Returns `Stale` when bps is met but age falls in the grace window
-    /// `(max_age, max_age + ttl_grace_ledgers * 5]`. Returns `Uncovered`
-    /// otherwise, including when there is no data.
-    pub fn is_covered(
     /// True when both the supply snapshot and the chosen report are at most
     /// `max_age` seconds old and coverage is at least `min_bps` (inclusive).
     ///
@@ -1229,42 +1252,25 @@ impl CoverageLedger {
         }
     }
 
-    /// Evaluate currently retained figures at a historical ledger sequence.
-    ///
-    /// Replaced figures are not retained, so a value whose latest stored
-    /// version was posted after `as_of_ledger` is unavailable. The target
-    /// timestamp is estimated from the five-second ledger cadence.
-    pub fn is_covered_at(
-        env: Env,
-        sac: Address,
-        min_bps: u32,
-        max_age: u64,
-        min_tier: Tier,
-    ) -> CoverageStatus {
-        let coverage = match Self::coverage(env.clone(), sac, min_tier) {
-            Some(c) => c,
-            None => return CoverageStatus::Uncovered,
-        };
-        if coverage.bps < min_bps {
-            return CoverageStatus::Uncovered;
-        }
-        let now = env.ledger().timestamp();
-        let supply_age = now.saturating_sub(coverage.supply_timestamp);
-        let report_age = now.saturating_sub(coverage.report_as_of);
-        let age = supply_age.max(report_age);
-        if age <= max_age {
-            return CoverageStatus::Covered;
-        }
-        let grace_ledgers: u32 = env
-            .storage()
+    /// Set the highest coverage a reserve report may claim, in basis points
+    /// (10_000 = 100%). `post_reserve` refuses a figure that would put the
+    /// asset above this ceiling with `CoverageAboveCeiling`. The default is
+    /// `MAX_PLAUSIBLE_BPS`, so an unconfigured ledger accepts anything the
+    /// plausibility window allows. Lowering the ceiling leaves stored figures
+    /// alone; it only governs new reports.
+    pub fn set_max_coverage_bps(env: Env, max_coverage_bps: u32) {
+        admin(&env).require_auth();
+        env.storage()
             .instance()
-            .get(&DataKey::TtlGrace)
-            .unwrap_or(0);
-        let grace_secs = (grace_ledgers as u64).saturating_mul(5);
-        if age <= max_age.saturating_add(grace_secs) {
-            return CoverageStatus::Stale;
-        }
-        CoverageStatus::Uncovered
+            .set(&DataKey::MaxCoverageBps, &max_coverage_bps);
+        bump_instance(&env);
+        MaxCoverageBpsUpdated { max_coverage_bps }.publish(&env);
+    }
+
+    /// The current ceiling on a new report's claimed coverage, in basis
+    /// points. `MAX_PLAUSIBLE_BPS` when the admin has never set one.
+    pub fn max_coverage_bps(env: Env) -> u32 {
+        max_coverage_bps(&env)
     }
 
     /// Set the TTL grace window in ledgers (1 ledger ≈ 5 seconds). Callers
@@ -1290,6 +1296,19 @@ impl CoverageLedger {
             bump_instance(&env);
         }
         grace
+    }
+
+    /// Evaluate currently retained figures at a historical ledger sequence.
+    ///
+    /// Replaced figures are not retained, so a value whose latest stored
+    /// version was posted after `as_of_ledger` is unavailable. The target
+    /// timestamp is estimated from the five-second ledger cadence.
+    pub fn is_covered_at(
+        env: Env,
+        sac: Address,
+        min_bps: u32,
+        max_age: u64,
+        min_tier: Tier,
         as_of_ledger: u32,
     ) -> bool {
         let current_ledger = env.ledger().sequence();

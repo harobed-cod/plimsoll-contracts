@@ -17,11 +17,9 @@ const UNIT: i128 = 10_000_000;
 
 struct Fixture {
     env: Env,
-    admin: Address,
     vault: CoveredVaultClient<'static>,
     ledger: LedgerClient<'static>,
     token: TokenClient<'static>,
-    admin: Address,
     sac: Address,
     issuer: Address,
     poster: Address,
@@ -60,14 +58,12 @@ fn setup() -> Fixture {
     let vault_id = env.register(
         CoveredVault,
         (
-            admin.clone(),
+            vault_admin.clone(),
             ledger_id,
             sac.clone(),
             10_000u32,
             DAY,
             Tier::IssuerSigned,
-            admin.clone(),
-            vault_admin.clone(),
         ),
     );
     let vault = CoveredVaultClient::new(&env, &vault_id);
@@ -78,11 +74,9 @@ fn setup() -> Fixture {
 
     Fixture {
         env,
-        admin,
         vault,
         ledger,
         token,
-        admin,
         sac,
         issuer,
         poster,
@@ -189,7 +183,8 @@ fn get_balance_reads_the_on_chain_token_balance() {
     f.vault.deposit(&f.user, &(100 * UNIT));
     assert_eq!(f.vault.get_balance(), 100 * UNIT);
     assert_eq!(f.vault.get_balance(), f.token.balance(&f.vault.address));
-    f.vault.withdraw(&f.user, &(40 * UNIT));
+    f.vault.request_withdraw(&f.user, &(40 * UNIT));
+    f.vault.execute_withdraw(&f.user);
     assert_eq!(f.vault.get_balance(), 60 * UNIT);
 }
 
@@ -323,20 +318,17 @@ fn deposit_emits_coverage_dropped_when_post_deposit_coverage_is_false() {
     let sac = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    let admin = Address::generate(&env);
     let ledger = env.register(FlakyLedger, ());
     let vault_admin = Address::generate(&env);
     let vault_id = env.register(
         CoveredVault,
         (
-            admin,
-            Address::generate(&env),
+            vault_admin,
             ledger,
             sac.clone(),
             10_000u32,
             DAY,
             Tier::IssuerSigned,
-            vault_admin,
         ),
     );
     let vault = CoveredVaultClient::new(&env, &vault_id);
@@ -492,11 +484,11 @@ fn update_thresholds_changes_config() {
     report(&f, 1_000 * UNIT, 1_000 * UNIT);
     // Raise min_bps above 100% → vault closes.
     f.vault
-        .update_thresholds(&f.vault_admin, &10_001u32, &DAY, &Tier::IssuerSigned);
+        .update_thresholds(&10_001u32, &DAY, &Tier::IssuerSigned);
     assert!(!f.vault.can_deposit());
     // Restore to 100% → vault opens again.
     f.vault
-        .update_thresholds(&f.vault_admin, &10_000u32, &DAY, &Tier::IssuerSigned);
+        .update_thresholds(&10_000u32, &DAY, &Tier::IssuerSigned);
     assert!(f.vault.can_deposit());
     let cfg = f.vault.config();
     assert_eq!(cfg.min_bps, 10_000);
@@ -508,7 +500,7 @@ fn update_thresholds_changes_config() {
 fn update_thresholds_emits_event() {
     let f = setup();
     f.vault
-        .update_thresholds(&f.vault_admin, &9_000u32, &(2 * DAY), &Tier::Transcribed);
+        .update_thresholds(&9_000u32, &(2 * DAY), &Tier::Transcribed);
     let cfg = f.vault.config();
     assert_eq!(cfg.min_bps, 9_000);
     assert_eq!(cfg.max_age, 2 * DAY);
@@ -523,8 +515,10 @@ fn update_thresholds_tightens_deposit_gate() {
     assert!(f.vault.can_deposit());
     // Require AuditorSigned — no such report exists.
     f.vault
-        .update_thresholds(&f.vault_admin, &10_000u32, &DAY, &Tier::AuditorSigned);
+        .update_thresholds(&10_000u32, &DAY, &Tier::AuditorSigned);
     assert!(!f.vault.can_deposit());
+}
+
 #[test]
 fn deposit_propagates_a_paused_ledger() {
     let f = setup();
@@ -542,12 +536,12 @@ fn deposit_propagates_a_paused_ledger() {
 #[test]
 fn propose_and_accept_admin_transfers_role_and_emits_events() {
     let f = setup();
-    assert_eq!(f.vault.admin(), f.admin);
+    assert_eq!(f.vault.admin(), f.vault_admin);
     assert_eq!(f.vault.pending_admin(), None);
 
     let next_admin = Address::generate(&f.env);
     f.vault.propose_admin(&next_admin);
-    assert_eq!(f.env.auths()[0].0, f.admin);
+    assert_eq!(f.env.auths()[0].0, f.vault_admin);
 
     let events = f.env.events().all().filter_by_contract(&f.vault.address);
     let (topics, data) = decode_event(&f.env, events.events().last().unwrap());
@@ -561,7 +555,7 @@ fn propose_and_accept_admin_transfers_role_and_emits_events() {
         .unwrap()
         .is_empty());
     assert_eq!(f.vault.pending_admin(), Some(next_admin.clone()));
-    assert_eq!(f.vault.admin(), f.admin);
+    assert_eq!(f.vault.admin(), f.vault_admin);
 
     f.vault.accept_admin();
     assert_eq!(f.env.auths()[0].0, next_admin);
@@ -570,7 +564,7 @@ fn propose_and_accept_admin_transfers_role_and_emits_events() {
     let (topics, data) = decode_event(&f.env, events.events().last().unwrap());
     let expected_topics: Vec<Val> = (
         Symbol::new(&f.env, "vault_admin_transferred"),
-        f.admin.clone(),
+        f.vault_admin.clone(),
         next_admin.clone(),
     )
         .into_val(&f.env);
@@ -587,59 +581,4 @@ fn accept_admin_without_proposal_fails() {
     let f = setup();
     let res = f.vault.try_accept_admin();
     assert_eq!(res, Err(Ok(VaultError::NoPendingAdmin.into())));
-fn propose_and_accept_vault_admin_transfers_the_role() {
-    let f = setup();
-    let new_admin = Address::generate(&f.env);
-
-    f.vault.propose_vault_admin(&new_admin);
-    assert_eq!(f.vault.pending_vault_admin(), Some(new_admin.clone()));
-
-    f.vault.accept_vault_admin();
-    assert_eq!(f.vault.admin(), new_admin);
-    assert_eq!(f.vault.pending_vault_admin(), None);
-}
-
-#[test]
-fn only_current_admin_can_propose_vault_admin() {
-    let f = setup();
-    let new_admin = Address::generate(&f.env);
-    f.vault.propose_vault_admin(&new_admin);
-
-    let auths = f.env.auths();
-    assert_eq!(auths.len(), 1);
-    assert_eq!(auths[0].0, f.admin);
-}
-
-#[test]
-fn propose_vault_admin_without_admin_auth_fails() {
-    let f = setup();
-    let new_admin = Address::generate(&f.env);
-    // Clear mocked auths so require_auth() has nothing to satisfy.
-    f.env.mock_auths(&[]);
-    let res = f.vault.try_propose_vault_admin(&new_admin);
-    assert!(res.is_err());
-    assert_eq!(f.vault.pending_vault_admin(), None);
-}
-
-#[test]
-fn a_new_proposal_cancels_the_pending_one() {
-    let f = setup();
-    let first = Address::generate(&f.env);
-    let second = Address::generate(&f.env);
-
-    f.vault.propose_vault_admin(&first);
-    f.vault.propose_vault_admin(&second);
-    assert_eq!(f.vault.pending_vault_admin(), Some(second.clone()));
-
-    f.vault.accept_vault_admin();
-    assert_eq!(f.vault.admin(), second);
-}
-
-#[test]
-fn accept_vault_admin_without_a_pending_proposal_fails() {
-    let f = setup();
-    assert_eq!(
-        f.vault.try_accept_vault_admin(),
-        Err(Ok(VaultError::NoPendingAdmin.into()))
-    );
 }

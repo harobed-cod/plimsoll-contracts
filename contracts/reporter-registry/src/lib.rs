@@ -30,6 +30,20 @@ enum DataKey {
     PendingUpgrade,
     DisputeQuorum,
     Dispute(BytesN<32>),
+    PendingReporter(Address),
+    /// A reporter's self-assigned category tags.
+    Tags(Address),
+    /// Reverse index: reporters currently holding a given category tag.
+    Category(Symbol),
+    /// The coverage-ledger contract trusted to report post/retract outcomes
+    /// for reputation scoring. Kept separate from `Admin` since it names a
+    /// contract, not an account, and may be rotated independently.
+    Ledger,
+    /// A reporter's reputation score. Kept in its own key, like `Stake`,
+    /// rather than added to `ReporterInfo`: changing that struct's field
+    /// list would change the encoding of every existing reporter entry.
+    Score(Address),
+    DisplayName(Address),
 }
 
 #[contracttype]
@@ -47,20 +61,6 @@ pub struct DisputeRecord {
     pub watchers: Vec<Address>,
     pub opened_at: u64,
     pub status: DisputeStatus,
-    PendingReporter(Address),
-    /// A reporter's self-assigned category tags.
-    Tags(Address),
-    /// Reverse index: reporters currently holding a given category tag.
-    Category(Symbol),
-    /// The coverage-ledger contract trusted to report post/retract outcomes
-    /// for reputation scoring. Kept separate from `Admin` since it names a
-    /// contract, not an account, and may be rotated independently.
-    Ledger,
-    /// A reporter's reputation score. Kept in its own key, like `Stake`,
-    /// rather than added to `ReporterInfo`: changing that struct's field
-    /// list would change the encoding of every existing reporter entry.
-    Score(Address),
-    DisplayName(Address),
 }
 
 #[contracterror]
@@ -76,13 +76,13 @@ pub enum RegistryError {
     DuplicateDispute = 7,
     DisputeAlreadyRejected = 8,
     HoldingPeriodElapsed = 9,
-    InvalidConfirmWindow = 6,
-    PendingRegistrationNotFound = 7,
-    RegistrationExpired = 8,
-    InvalidStakeAmount = 6,
-    InsufficientStake = 7,
-    TooManyTags = 8,
-    UntrustedLedger = 9,
+    InvalidConfirmWindow = 10,
+    PendingRegistrationNotFound = 11,
+    RegistrationExpired = 12,
+    InvalidStakeAmount = 13,
+    InsufficientStake = 14,
+    TooManyTags = 15,
+    UntrustedLedger = 16,
 }
 
 #[contractevent]
@@ -261,6 +261,12 @@ fn deregister_one(env: &Env, reporter: Address) {
     env.storage()
         .persistent()
         .remove(&DataKey::Metadata(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PendingReporter(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::DisplayName(reporter.clone()));
     let stake_key = DataKey::Stake(reporter.clone());
     if let Some(old_stake) = env.storage().persistent().get::<_, i128>(&stake_key) {
         env.storage().persistent().remove(&stake_key);
@@ -526,28 +532,6 @@ impl ReporterRegistry {
                 .has(&DataKey::Reporter(reporter.clone()))
             {
                 deregister_one(&env, reporter);
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Reporter(reporter.clone()));
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Metadata(reporter.clone()));
-        env.storage()
-            .persistent()
-            .remove(&DataKey::PendingReporter(reporter.clone()));
-        bump_instance(&env);
-        ReporterRevoked { reporter }.publish(&env);
-            .remove(&DataKey::DisplayName(reporter.clone()));
-        let stake_key = DataKey::Stake(reporter.clone());
-        if let Some(old_stake) = env.storage().persistent().get::<_, i128>(&stake_key) {
-            env.storage().persistent().remove(&stake_key);
-            if old_stake > 0 {
-                StakeChanged {
-                    reporter: reporter.clone(),
-                    old_stake,
-                    new_stake: 0,
-                }
-                .publish(&env);
             }
         }
     }
@@ -934,6 +918,26 @@ impl ReporterRegistry {
         }
 
         env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        bump_instance(&env);
+        ReportDisputed {
+            report_id: report_id.clone(),
+            watcher,
+            dispute_count,
+        }
+        .publish(&env);
+        if record.status == DisputeStatus::Rejected {
+            ReportRejected {
+                report_id,
+                dispute_count,
+            }
+            .publish(&env);
+        }
+        record.status
+    }
+
     /// Name the coverage-ledger contract trusted to report post/retract
     /// outcomes via `record_report_outcome`. One ledger at a time; setting a
     /// new one replaces it. Admin-gated, since this grants that contract
@@ -979,22 +983,12 @@ impl ReporterRegistry {
             .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         bump_instance(&env);
 
-        ReportDisputed {
-            report_id: report_id.clone(),
-            watcher,
-            dispute_count,
+        ReputationChanged {
+            reporter,
+            old_score,
+            new_score,
         }
         .publish(&env);
-
-        if record.status == DisputeStatus::Rejected {
-            ReportRejected {
-                report_id,
-                dispute_count,
-            }
-            .publish(&env);
-        }
-
-        record.status
     }
 
     /// Return the dispute record for `report_id`, if any.
@@ -1007,12 +1001,6 @@ impl ReporterRegistry {
                 .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         }
         record
-        ReputationChanged {
-            reporter,
-            old_score,
-            new_score,
-        }
-        .publish(&env);
     }
 
     /// A reporter's reputation score, or `0` when no outcome has ever been
