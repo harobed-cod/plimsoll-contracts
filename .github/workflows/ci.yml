@@ -152,6 +152,7 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
+      issues: write
       pull-requests: write
     steps:
       - uses: actions/checkout@v7
@@ -213,7 +214,7 @@ jobs:
           ])
           pathlib.Path("target/tarpaulin/comment.md").write_text(body)
       - name: Comment PR with coverage summary
-        if: always() && github.event_name == 'pull_request' && hashFiles('target/tarpaulin/comment.md') != ''
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && hashFiles('target/tarpaulin/comment.md') != ''
         uses: actions/github-script@v9
         with:
           script: |
@@ -247,11 +248,16 @@ jobs:
       - name: Measure PR wasm sizes
         run: python3 scripts/wasm_size_diff.py measure /tmp/pr-sizes.json
       - name: Build wasm (base branch)
+        # The current head of the base branch, not
+        # `pull_request.base.sha`: that is the base commit as it stood when
+        # the pull request was opened, so an older branch measured itself
+        # against a main that has since moved -- and, while main was being
+        # reconstructed, against a commit that does not compile.
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          git fetch --depth=1 origin "$BASE_SHA"
-          git worktree add /tmp/base-ref "$BASE_SHA"
+          git fetch --depth=1 origin "$BASE_REF"
+          git worktree add /tmp/base-ref FETCH_HEAD
           mkdir -p /tmp/base-ref/scripts
           cp scripts/wasm_size_diff.py /tmp/base-ref/scripts/wasm_size_diff.py
           cd /tmp/base-ref
@@ -260,7 +266,7 @@ jobs:
       - name: Generate size report
         run: python3 scripts/wasm_size_diff.py report /tmp/base-sizes.json /tmp/pr-sizes.json /tmp/size-report.md
       - name: Comment on pull request
-        if: always()
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/post_wasm_size_comment.sh "${{ github.repository }}" "${{ github.event.pull_request.number }}" /tmp/size-report.md
