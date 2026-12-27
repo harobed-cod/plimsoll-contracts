@@ -1,10 +1,10 @@
 {
-  "_comment": "Byte ceiling per contract wasm, checked by scripts/check_wasm_sizes.py after `stellar contract build`. Each is set at the measured size plus about 10% headroom. Raise a budget deliberately, in the commit that needs the room, so growth is argued for rather than absorbed. 2026-11-29: budgets re-measured after the merge repair and the max_coverage_bps ceiling (#129). coverage_ledger 40528 bytes, covered_vault 10069, reporter_registry 23738. covered_vault rose to 11500 and reporter_registry to 26000 because the previously merged vault admin transfer, thresholds, reputation, tags and dispute features are now actually compiled in. The upgrade_fixture_* budgets equal their real contract's, since each fixture compiles that contract's lib.rs and is the same size.",
+  "_comment": "Byte ceiling per contract wasm, checked by scripts/check_wasm_sizes.py against target/wasm32v1-none/release after `stellar contract build`. Raise a budget deliberately, in the commit that needs the room, so growth is argued for rather than absorbed. These budgets were re-measured on 2026-12-25 after reconstructing main from a corrupted auto-merge state: coverage_ledger 55956, covered_vault 17477, reporter_registry 34094, and the upgrade fixtures equal to their real contract (each compiles that contract's lib.rs). Each budget is the measured size plus ~10% headroom. The earlier size-budgets.json had been corrupted into several concatenated copies and listed optimized-era numbers far below the current unoptimized release sizes; tighten these as a future change shrinks the wasm.",
   "budgets": {
-    "coverage_ledger": 41000,
-    "covered_vault": 11500,
-    "reporter_registry": 26000,
-    "upgrade_fixture_ledger": 41000,
-    "upgrade_fixture_registry": 26000
+    "coverage_ledger": 62000,
+    "covered_vault": 19500,
+    "reporter_registry": 38000,
+    "upgrade_fixture_ledger": 62000,
+    "upgrade_fixture_registry": 38000
   }
 }

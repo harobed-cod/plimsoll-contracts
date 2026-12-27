@@ -19,7 +19,7 @@ call returns — is in [auth-model.md](auth-model.md).
 ## What the call gives you
 
 ```rust
-is_covered(sac: Address, min_bps: u32, max_age: u64, min_tier: Tier) -> bool
+is_covered(sac: Address, min_bps: u32, max_age: u64, min_tier: Tier) -> CoverageStatus
 ```
 
 `is_covered` returns `CoverageStatus::Covered` when all of these hold:
@@ -154,8 +154,8 @@ fn policy(env: &Env) -> Policy {
         .expect("policy is set in the constructor")
 }
 
-/// One cross-contract call. `is_covered` is true only for fresh figures that
-/// meet the policy; stale and under-backed figures both block acceptance.
+/// One cross-contract call. Returns true only when `is_covered` returns
+/// `Covered`; `Stale` and `Uncovered` both block acceptance.
 fn covered(env: &Env, p: &Policy) -> bool {
     CoverageLedgerClient::new(env, &p.ledger).is_covered(
         &p.asset,
@@ -227,9 +227,9 @@ contract code.
 Two habits from `covered-vault` worth keeping:
 
 - **Gate the way in, not the way out.** Refuse new deposits, loans against or
-  listings of an uncovered asset, but never block users from withdrawing
-  what they already hold. A reserve report going stale is not a reason to
-  trap funds.
+  listings of an uncovered asset, but keep withdrawals available regardless
+  of coverage. An independent large-withdrawal approval policy may still
+  protect users from unauthorized or mistaken transfers.
 - **Ask at the moment you need the answer.** Do not store the result. It
   changes when a report ages past `max_age`, which can happen without any
   transaction touching the ledger.

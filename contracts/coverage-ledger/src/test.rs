@@ -2,9 +2,11 @@ extern crate std;
 
 use super::*;
 use plimsoll_types::CoverageStatus;
+use plimsoll_types::ReporterEntry;
 use reporter_registry::{ReporterRegistry, ReporterRegistryClient};
 use soroban_sdk::{
     testutils::{Address as _, AuthorizedFunction, Events, Ledger as _, MockAuth, MockAuthInvoke},
+    token::StellarAssetClient,
     xdr::{ContractEventBody, ScErrorCode, ScErrorType},
     Address, Bytes, BytesN, Env, Error, IntoVal, Map, String, Symbol, TryFromVal, Val,
 };
@@ -128,8 +130,26 @@ fn last_ledger_topics(f: &Fixture) -> Vec<Val> {
 
 fn listed() -> Fixture {
     let f = setup();
-    f.ledger.list_asset(&f.sac);
+    f.ledger.list_asset(&f.sac, &None);
     f
+}
+
+fn preflight_report(
+    f: &Fixture,
+    reporter: &Address,
+    sac: &Address,
+    amount: i128,
+    as_of: u64,
+    doc_uri: &String,
+) -> Result<(), LedgerError> {
+    match f
+        .ledger
+        .try_can_post_reserve(reporter, sac, &amount, &as_of, &hash(&f.env, 42), doc_uri)
+    {
+        Ok(Ok(())) => Ok(()),
+        Err(Ok(error)) => Err(error),
+        other => panic!("unexpected can_post_reserve result: {other:?}"),
+    }
 }
 
 // ---- list_asset -----------------------------------------------------------
@@ -137,7 +157,7 @@ fn listed() -> Fixture {
 #[test]
 fn list_asset_reads_code_and_issuer_from_sac() {
     let f = setup();
-    let record = f.ledger.list_asset(&f.sac);
+    let record = f.ledger.list_asset(&f.sac, &None);
     assert_eq!(record.issuer, f.issuer);
     assert_eq!(record.sac, f.sac);
     assert_eq!(record.listed_at, T0);
@@ -148,7 +168,7 @@ fn list_asset_reads_code_and_issuer_from_sac() {
 #[test]
 fn list_asset_twice_fails() {
     let f = listed();
-    let res = f.ledger.try_list_asset(&f.sac);
+    let res = f.ledger.try_list_asset(&f.sac, &None);
     assert_eq!(res, Err(Ok(LedgerError::AlreadyListed.into())));
 }
 
@@ -156,14 +176,14 @@ fn list_asset_twice_fails() {
 fn list_asset_rejects_wasm_contract() {
     let f = setup();
     // The registry is a Wasm-style contract, not a Stellar Asset Contract.
-    let res = f.ledger.try_list_asset(&f.registry.address);
+    let res = f.ledger.try_list_asset(&f.registry.address, &None);
     assert_eq!(res, Err(Ok(LedgerError::NotAStellarAsset.into())));
 }
 
 #[test]
 fn list_asset_rejects_account_address() {
     let f = setup();
-    let res = f.ledger.try_list_asset(&Address::generate(&f.env));
+    let res = f.ledger.try_list_asset(&Address::generate(&f.env), &None);
     assert!(res.is_err());
 }
 
@@ -176,7 +196,7 @@ fn asset_count_is_zero_on_a_fresh_ledger() {
 #[test]
 fn asset_count_increments_per_listed_asset() {
     let f = setup();
-    f.ledger.list_asset(&f.sac);
+    f.ledger.list_asset(&f.sac, &None);
     assert_eq!(f.ledger.asset_count(), 1);
 
     let second_admin = Address::generate(&f.env);
@@ -184,7 +204,7 @@ fn asset_count_increments_per_listed_asset() {
         .env
         .register_stellar_asset_contract_v2(second_admin)
         .address();
-    f.ledger.list_asset(&second_sac);
+    f.ledger.list_asset(&second_sac, &None);
     assert_eq!(f.ledger.asset_count(), 2);
 }
 
@@ -219,7 +239,7 @@ fn parse_accepts_real_name() {
 #[test]
 fn asset_listed_event_matches_the_documented_layout() {
     let f = setup();
-    let record = f.ledger.list_asset(&f.sac);
+    let record = f.ledger.list_asset(&f.sac, &None);
 
     let (topics, data) = last_ledger_event(&f);
     let expected_topics: Vec<Val> =
@@ -343,6 +363,22 @@ fn post_supply_requires_poster_role() {
 }
 
 #[test]
+fn post_supply_rejects_poster_below_minimum_stake() {
+    let f = listed();
+    let stake = f
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env));
+    f.registry.set_stake_requirement(&stake.address(), &100);
+    StellarAssetClient::new(&f.env, &stake.address()).mint(&f.poster, &99);
+
+    let res = f
+        .ledger
+        .try_post_supply(&f.poster, &f.sac, &UNIT, &990, &hash(&f.env, 1));
+    assert_eq!(res, Err(Ok(LedgerError::InsufficientStake.into())));
+    assert_eq!(f.ledger.get_supply(&f.sac), None);
+}
+
+#[test]
 fn post_supply_requires_listed_asset() {
     let f = setup();
     let res = f
@@ -410,6 +446,128 @@ fn revoked_poster_cannot_post() {
 }
 
 // ---- post_reserve ---------------------------------------------------------
+
+#[test]
+fn report_preflight_accepts_valid_input_without_posting() {
+    let f = listed();
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, UNIT, T0, &uri(&f.env)),
+        Ok(())
+    );
+    assert!(f.ledger.get_report(&f.sac, &Tier::AuditorSigned).is_none());
+}
+
+#[test]
+fn report_preflight_rejects_paused_ledger() {
+    let f = listed();
+    f.ledger.pause();
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, UNIT, T0, &uri(&f.env)),
+        Err(LedgerError::Paused)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_unlisted_asset() {
+    let f = setup();
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, UNIT, T0, &uri(&f.env)),
+        Err(LedgerError::AssetNotListed)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_non_reporter() {
+    let f = listed();
+    let stranger = Address::generate(&f.env);
+
+    assert_eq!(
+        preflight_report(&f, &stranger, &f.sac, UNIT, T0, &uri(&f.env)),
+        Err(LedgerError::NotReporter)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_negative_amount() {
+    let f = listed();
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, -1, T0, &uri(&f.env)),
+        Err(LedgerError::InvalidAmount)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_invalid_uri() {
+    let f = listed();
+    let empty = String::from_str(&f.env, "");
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, UNIT, T0, &empty),
+        Err(LedgerError::InvalidUri)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_future_timestamp() {
+    let f = listed();
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, UNIT, T0 + 1, &uri(&f.env)),
+        Err(LedgerError::FutureTimestamp)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_implausible_amount() {
+    let f = listed();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(1_000 * UNIT), &990, &hash(&f.env, 1));
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, 1, T0, &uri(&f.env)),
+        Err(LedgerError::ImplausibleAmount)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_stale_report() {
+    let f = listed();
+    f.ledger.post_reserve(
+        &f.auditor,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 1),
+        &uri(&f.env),
+    );
+
+    assert_eq!(
+        preflight_report(&f, &f.auditor, &f.sac, UNIT, T0, &uri(&f.env)),
+        Err(LedgerError::StaleReport)
+    );
+}
+
+#[test]
+fn report_preflight_rejects_full_reporter_tier() {
+    let f = listed();
+    let mut auditors = std::vec![f.auditor.clone()];
+    for _ in 1..MAX_REPORTERS_PER_TIER {
+        auditors.push(add_reporter(&f, Role::Auditor));
+    }
+    for (i, auditor) in auditors.iter().enumerate() {
+        post(&f, auditor, UNIT, T0 - 100 + i as u64);
+    }
+    let extra = add_reporter(&f, Role::Auditor);
+
+    assert_eq!(
+        preflight_report(&f, &extra, &f.sac, UNIT, T0, &uri(&f.env)),
+        Err(LedgerError::TooManyReporters)
+    );
+}
 
 #[test]
 fn issuer_report_is_issuer_signed() {
@@ -1032,7 +1190,7 @@ fn second_sac(f: &Fixture) -> Address {
         .env
         .register_stellar_asset_contract_v2(Address::generate(&f.env));
     let sac = handle.address();
-    f.ledger.list_asset(&sac);
+    f.ledger.list_asset(&sac, &None::<Symbol>);
     sac
 }
 
@@ -1114,7 +1272,7 @@ fn alias_follows_at_most_one_hop() {
         .env
         .register_stellar_asset_contract_v2(Address::generate(&f.env));
     let end = handle.address();
-    f.ledger.list_asset(&end);
+    f.ledger.list_asset(&end, &None);
 
     // Supply + reserve only on `end` (use auditor since we don't have end's issuer).
     f.ledger
@@ -1419,7 +1577,7 @@ fn reporters_per_tier_are_capped_per_asset() {
         .env
         .register_stellar_asset_contract_v2(Address::generate(&f.env))
         .address();
-    f.ledger.list_asset(&other);
+    f.ledger.list_asset(&other, &None);
     let late = add_reporter(&f, Role::Auditor);
     f.ledger
         .post_reserve(&late, &other, &UNIT, &T0, &hash(&f.env, 6), &uri(&f.env));
@@ -1530,6 +1688,7 @@ fn legacy_report(
         reporter: reporter.clone(),
         doc_hash: hash(&f.env, 8),
         doc_uri: uri(&f.env),
+        protocol_version: PROTOCOL_VERSION,
     }
 }
 
@@ -2143,6 +2302,430 @@ fn a_new_proposal_restarts_the_clock() {
     );
 }
 
+// ---- issuer delegate ------------------------------------------------------
+
+fn appoint(f: &Fixture) -> Address {
+    let delegate = Address::generate(&f.env);
+    f.ledger
+        .set_issuer_delegate(&f.sac, &Some(delegate.clone()));
+    delegate
+}
+
+#[test]
+fn set_issuer_delegate_appoints_replaces_and_clears() {
+    let f = listed();
+    assert_eq!(f.ledger.get_issuer_delegate(&f.sac), None);
+    let first = appoint(&f);
+    assert_eq!(f.ledger.get_issuer_delegate(&f.sac), Some(first));
+    let second = appoint(&f);
+    assert_eq!(f.ledger.get_issuer_delegate(&f.sac), Some(second));
+    f.ledger.set_issuer_delegate(&f.sac, &None);
+    assert_eq!(f.ledger.get_issuer_delegate(&f.sac), None);
+}
+
+#[test]
+fn set_issuer_delegate_is_signed_by_the_issuer() {
+    let f = listed();
+    let delegate = appoint(&f);
+    let call = AuthorizedFunction::Contract((
+        f.ledger.address.clone(),
+        Symbol::new(&f.env, "set_issuer_delegate"),
+        (f.sac.clone(), Some(delegate)).into_val(&f.env),
+    ));
+    let auths = f.env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, f.issuer);
+    assert_eq!(auths[0].1.function, call);
+}
+
+#[test]
+fn set_issuer_delegate_fails_without_the_issuers_signature() {
+    let f = listed();
+    let delegate = Address::generate(&f.env);
+    let args: soroban_sdk::Vec<Val> = (f.sac.clone(), Some(delegate.clone())).into_val(&f.env);
+    // Neither the ledger admin nor the would-be delegate can appoint it.
+    for signer in [&f.admin, &delegate] {
+        authorise_only(&f, &[(signer, "set_issuer_delegate", args.clone())]);
+        assert_eq!(
+            f.ledger
+                .try_set_issuer_delegate(&f.sac, &Some(delegate.clone())),
+            Err(Ok(auth_failure()))
+        );
+    }
+    f.env.mock_all_auths();
+    assert_eq!(f.ledger.get_issuer_delegate(&f.sac), None);
+}
+
+#[test]
+fn set_issuer_delegate_requires_a_listed_asset() {
+    let f = setup();
+    let delegate = Address::generate(&f.env);
+    assert_eq!(
+        f.ledger.try_set_issuer_delegate(&f.sac, &Some(delegate)),
+        Err(Ok(LedgerError::AssetNotListed.into()))
+    );
+    assert_eq!(
+        f.ledger.try_set_issuer_delegate(&f.sac, &None),
+        Err(Ok(LedgerError::AssetNotListed.into()))
+    );
+}
+
+#[test]
+fn get_issuer_delegate_on_an_unlisted_asset_is_none() {
+    let f = setup();
+    assert_eq!(f.ledger.get_issuer_delegate(&f.sac), None);
+}
+
+#[test]
+fn issuer_delegate_set_event_matches_the_documented_layout() {
+    let f = listed();
+    let delegate = appoint(&f);
+    let (topics, data) = last_ledger_event(&f);
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&f.env, "issuer_delegate_set"), f.sac.clone()).into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+    let expected_data = Map::from_array(
+        &f.env,
+        [(Symbol::new(&f.env, "delegate"), delegate.into_val(&f.env))],
+    );
+    assert_eq!(data, expected_data);
+}
+
+#[test]
+fn issuer_delegate_cleared_event_matches_the_documented_layout() {
+    let f = listed();
+    appoint(&f);
+    f.ledger.set_issuer_delegate(&f.sac, &None);
+    let (topics, data) = last_ledger_event(&f);
+    let expected_topics: Vec<Val> = (
+        Symbol::new(&f.env, "issuer_delegate_cleared"),
+        f.sac.clone(),
+    )
+        .into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(data, Map::<Symbol, Val>::new(&f.env));
+}
+
+#[test]
+fn a_delegate_posts_issuer_signed() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    let delegate = appoint(&f);
+    assert_eq!(post(&f, &delegate, 101 * UNIT, T0 - 60), Tier::IssuerSigned);
+    let r = f.ledger.get_report(&f.sac, &Tier::IssuerSigned).unwrap();
+    assert_eq!(r.reporter, delegate);
+    assert_eq!(r.amount, 101 * UNIT);
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &3_600, &Tier::IssuerSigned));
+}
+
+#[test]
+fn a_delegate_who_is_also_an_auditor_posts_issuer_signed() {
+    let f = listed();
+    f.ledger
+        .set_issuer_delegate(&f.sac, &Some(f.auditor.clone()));
+    assert_eq!(post(&f, &f.auditor, UNIT, T0 - 60), Tier::IssuerSigned);
+}
+
+#[test]
+fn a_delegate_speaks_only_for_its_own_asset() {
+    let f = listed();
+    let other = f
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
+    f.ledger.list_asset(&other, &None);
+    let delegate = appoint(&f);
+    assert_eq!(post(&f, &delegate, UNIT, T0 - 60), Tier::IssuerSigned);
+    assert_eq!(
+        f.ledger.try_post_reserve(
+            &delegate,
+            &other,
+            &UNIT,
+            &(T0 - 60),
+            &hash(&f.env, 4),
+            &uri(&f.env)
+        ),
+        Err(Ok(LedgerError::NotReporter.into()))
+    );
+}
+
+// ---- get_recent_reports (issue #90) ----------------------------------------
+
+#[test]
+fn recent_reports_empty_before_any_post() {
+    let f = listed();
+    assert_eq!(f.ledger.get_recent_reports(&0).len(), 0);
+    assert_eq!(f.ledger.get_recent_reports(&50).len(), 0);
+}
+
+#[test]
+fn recent_reports_newest_first() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0 - 300);
+    post(&f, &f.issuer, 2 * UNIT, T0 - 200);
+    post(&f, &f.transcriber, 3 * UNIT, T0 - 100);
+
+    let recent = f.ledger.get_recent_reports(&10);
+    assert_eq!(recent.len(), 3);
+    // Most recently posted is first.
+    assert_eq!(recent.get(0).unwrap().report.amount, 3 * UNIT);
+    assert_eq!(recent.get(1).unwrap().report.amount, 2 * UNIT);
+    assert_eq!(recent.get(2).unwrap().report.amount, UNIT);
+}
+
+#[test]
+fn recent_reports_includes_sac() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0);
+    let recent = f.ledger.get_recent_reports(&1);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent.get(0).unwrap().sac, f.sac);
+}
+
+#[test]
+fn recent_reports_n_caps_the_result() {
+    let f = listed();
+    for i in 1u64..=5 {
+        post(&f, &f.auditor, UNIT * i as i128, T0 - (10 - i));
+    }
+    let recent = f.ledger.get_recent_reports(&3);
+    assert_eq!(recent.len(), 3);
+}
+
+#[test]
+fn recent_reports_capped_at_50() {
+    let f = listed();
+    // Rotate through reporters to stay under the per-tier cap.
+    let mut auditors = std::vec![f.auditor.clone()];
+    for _ in 1..MAX_REPORTERS_PER_TIER {
+        auditors.push(add_reporter(&f, Role::Auditor));
+    }
+    // Advance ledger so all 60 timestamps (T0..T0+59) are in the past.
+    f.env.ledger().set_timestamp(T0 + 100);
+    // Post 60 reports across the 4 auditors (15 each).
+    for i in 0u64..60 {
+        let reporter = &auditors[(i as usize) % MAX_REPORTERS_PER_TIER as usize];
+        f.ledger.post_reserve(
+            reporter,
+            &f.sac,
+            &UNIT,
+            &(T0 + i),
+            // +1 so i == 0 does not produce the all-zero hash, which
+            // post_reserve now rejects.
+            &hash(&f.env, (i % 254 + 1) as u8),
+            &uri(&f.env),
+        );
+    }
+    // get_recent_reports(100) is still bounded at 50.
+    let recent = f.ledger.get_recent_reports(&100);
+    assert_eq!(recent.len(), 50);
+}
+
+#[test]
+fn recent_reports_zero_n_returns_empty() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0);
+    assert_eq!(f.ledger.get_recent_reports(&0).len(), 0);
+}
+
+// ---- coverage_bps view (issue #93) -----------------------------------------
+
+#[test]
+fn coverage_bps_view_none_without_data() {
+    let f = listed();
+    let day = 86_400u64;
+    assert_eq!(f.ledger.coverage_bps(&f.sac, &day), None);
+    // Supply only — no report.
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    assert_eq!(f.ledger.coverage_bps(&f.sac, &day), None);
+}
+
+#[test]
+fn coverage_bps_view_returns_bps_as_u128() {
+    let f = listed();
+    let day = 86_400u64;
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.auditor,
+        &f.sac,
+        &(102 * UNIT),
+        &(T0 - 100),
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+    let bps = f.ledger.coverage_bps(&f.sac, &day).unwrap();
+    assert_eq!(bps, 10_200u128);
+}
+
+#[test]
+fn coverage_bps_view_none_when_supply_stale() {
+    let f = listed();
+    let max_age = 3_600u64; // 1 hour
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+    // Two hours later supply is stale.
+    f.env.ledger().set_timestamp(T0 + 2 * max_age);
+    assert_eq!(f.ledger.coverage_bps(&f.sac, &max_age), None);
+}
+
+// ---- sign_coverage --------------------------------------------------------
+
+#[test]
+fn sign_coverage_returns_verifiable_proof_when_covered() {
+    let f = setup();
+    f.ledger.list_asset(&f.sac, &None);
+    let seq = f.env.ledger().sequence();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(1_000 * UNIT), &seq, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(1_050 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+    let proof = f
+        .ledger
+        .sign_coverage(&f.sac, &10_000, &DAY, &Tier::IssuerSigned);
+    let att = plimsoll_types::attestation::verify_coverage_attestation(&f.env, &proof)
+        .expect("proof should verify");
+
+    assert_eq!(att.asset, f.sac);
+    assert_eq!(att.ledger_contract, f.ledger.address);
+    assert_eq!(att.min_bps, 10_000);
+    assert_eq!(att.max_age, DAY);
+    assert_eq!(att.min_tier, Tier::IssuerSigned);
+    assert!(att.covered);
+    assert_eq!(att.ledger_sequence, seq);
+    assert_eq!(att.ledger_timestamp, T0);
+}
+
+#[test]
+fn coverage_bps_view_none_when_report_stale() {
+    let f = listed();
+    let max_age = 3_600u64;
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(100 * UNIT),
+        &(T0 - 2 * max_age - 1),
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+    assert_eq!(f.ledger.coverage_bps(&f.sac, &max_age), None);
+}
+
+#[test]
+fn coverage_bps_view_uses_weakest_tier_floor() {
+    let f = listed();
+    let day = 86_400u64;
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    // Only a transcribed report.
+    f.ledger.post_reserve(
+        &f.transcriber,
+        &f.sac,
+        &(75 * UNIT),
+        &(T0 - 60),
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+    let bps = f.ledger.coverage_bps(&f.sac, &day).unwrap();
+    assert_eq!(bps, 7_500u128);
+}
+
+// ---- dispute resolution (issue #91) ----------------------------------------
+
+fn register_watcher(f: &Fixture) -> Address {
+    let w = Address::generate(&f.env);
+    f.registry
+        .set_reporter(&w, &Role::Watcher, &String::from_str(&f.env, "watcher"));
+    w
+}
+
+#[test]
+fn dispute_freezes_report_from_coverage() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.auditor, 100 * UNIT, T0 - 60);
+    let watcher = register_watcher(&f);
+
+    assert!(f.ledger.coverage(&f.sac, &Tier::AuditorSigned).is_some());
+    f.ledger.dispute_report(&watcher, &f.sac, &(T0 - 60));
+    assert_eq!(f.ledger.coverage(&f.sac, &Tier::AuditorSigned), None);
+}
+
+#[test]
+fn dispute_stores_a_dispute_record() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.auditor, 100 * UNIT, T0);
+    let watcher = register_watcher(&f);
+
+    f.ledger.dispute_report(&watcher, &f.sac, &T0);
+    let record = f.ledger.get_dispute_status(&f.sac, &T0).unwrap();
+    assert_eq!(record.disputer, watcher);
+    assert_eq!(
+        record.hold_until_ledger,
+        1_000 + DEFAULT_DISPUTE_HOLD_LEDGERS
+    );
+}
+
+#[test]
+fn sign_coverage_returns_verifiable_proof_when_uncovered() {
+    let f = setup();
+    f.ledger.list_asset(&f.sac, &None);
+    let seq = f.env.ledger().sequence();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(1_000 * UNIT), &seq, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(900 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+
+    let proof = f
+        .ledger
+        .sign_coverage(&f.sac, &10_000, &DAY, &Tier::IssuerSigned);
+    let att = plimsoll_types::attestation::verify_coverage_attestation(&f.env, &proof)
+        .expect("proof should verify");
+    assert!(!att.covered);
+    assert_eq!(att.ledger_sequence, seq);
+}
+
+#[test]
+fn sign_coverage_proof_rejects_tampering() {
+    let f = setup();
+    f.ledger.list_asset(&f.sac, &None);
+    let mut proof = f
+        .ledger
+        .sign_coverage(&f.sac, &10_000, &DAY, &Tier::IssuerSigned);
+    // Mutate the covered byte in the signed proof.
+    proof.set(5, 1);
+    assert_eq!(
+        plimsoll_types::attestation::verify_coverage_attestation(&f.env, &proof),
+        Err(plimsoll_types::attestation::AttestationError::DigestMismatch)
+    );
+}
+
 // ---- reporter_last_post (#138) --------------------------------------------
 
 fn another_asset(f: &Fixture) -> Address {
@@ -2176,7 +2759,7 @@ fn reporter_last_post_returns_the_post_timestamp_not_the_as_of() {
 fn reporter_last_post_is_per_reporter_and_per_asset() {
     let f = listed();
     let other = another_asset(&f);
-    f.ledger.list_asset(&other);
+    f.ledger.list_asset(&other, &None);
     post(&f, &f.issuer, UNIT, T0 - 10);
 
     assert_eq!(f.ledger.reporter_last_post(&f.issuer, &f.sac), Some(T0));
@@ -2279,7 +2862,7 @@ fn asset_reporter_pairs_keeps_a_report_whose_reporter_no_longer_counts() {
 fn asset_reporter_pairs_pages_with_a_cursor() {
     let f = listed();
     let other = another_asset(&f);
-    f.ledger.list_asset(&other);
+    f.ledger.list_asset(&other, &None);
     post(&f, &f.auditor, UNIT, T0 - 300);
     post(&f, &f.issuer, UNIT, T0 - 200);
     f.ledger.post_reserve(
@@ -2339,7 +2922,7 @@ fn asset_reporter_pairs_caps_a_page_at_fifty() {
             .register_stellar_asset_contract_v2(Address::generate(&f.env));
         let sac = handle.address();
         let issuer = handle.issuer().address();
-        f.ledger.list_asset(&sac);
+        f.ledger.list_asset(&sac, &None::<Symbol>);
         for (i, who) in auditors.iter().enumerate() {
             f.ledger.post_reserve(
                 who,
@@ -2497,6 +3080,95 @@ fn unpause_clears_the_flag_and_emits_the_admin() {
 }
 
 #[test]
+fn a_cleared_delegate_cannot_post_and_its_figures_stop_counting() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    let delegate = appoint(&f);
+    post(&f, &delegate, 100 * UNIT, T0 - 60);
+    f.ledger.set_issuer_delegate(&f.sac, &None);
+
+    assert_eq!(
+        f.ledger.try_post_reserve(
+            &delegate,
+            &f.sac,
+            &UNIT,
+            &(T0 - 30),
+            &hash(&f.env, 4),
+            &uri(&f.env)
+        ),
+        Err(Ok(LedgerError::NotReporter.into()))
+    );
+    assert_eq!(f.ledger.get_report(&f.sac, &Tier::IssuerSigned), None);
+    assert_eq!(f.ledger.get_reports(&f.sac).len(), 0);
+    assert_eq!(f.ledger.coverage(&f.sac, &Tier::Transcribed), None);
+}
+
+#[test]
+fn a_replaced_delegates_figures_stop_counting_until_reappointed() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    let first = appoint(&f);
+    post(&f, &first, 100 * UNIT, T0 - 10);
+    let second = appoint(&f);
+    post(&f, &second, 90 * UNIT, T0 - 60);
+
+    // The first delegate's fresher figure no longer counts.
+    let r = f.ledger.get_report(&f.sac, &Tier::IssuerSigned).unwrap();
+    assert_eq!(r.reporter, second);
+    assert_eq!(
+        f.ledger
+            .coverage(&f.sac, &Tier::IssuerSigned)
+            .unwrap()
+            .reserves,
+        90 * UNIT
+    );
+
+    f.ledger.set_issuer_delegate(&f.sac, &Some(first.clone()));
+    let r = f.ledger.get_report(&f.sac, &Tier::IssuerSigned).unwrap();
+    assert_eq!(r.reporter, first);
+}
+
+#[test]
+fn the_issuers_own_figures_count_whatever_the_delegate() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.issuer, 100 * UNIT, T0 - 60);
+    appoint(&f);
+    f.ledger.set_issuer_delegate(&f.sac, &None);
+    let r = f.ledger.get_report(&f.sac, &Tier::IssuerSigned).unwrap();
+    assert_eq!(r.reporter, f.issuer);
+}
+
+#[test]
+fn a_former_delegates_slot_is_reclaimed_when_the_tier_is_full() {
+    let f = listed();
+    post(&f, &f.issuer, UNIT, T0 - 60);
+    for _ in 1..MAX_REPORTERS_PER_TIER {
+        let delegate = appoint(&f);
+        post(&f, &delegate, UNIT, T0 - 60);
+    }
+    // The tier is full: the issuer and three delegates, all now former.
+    let current = appoint(&f);
+    assert_eq!(post(&f, &current, UNIT, T0 - 30), Tier::IssuerSigned);
+    let reporters: std::vec::Vec<Address> = f
+        .ledger
+        .get_reports(&f.sac)
+        .iter()
+        .map(|r| r.reporter)
+        .collect();
+    assert_eq!(reporters, std::vec![f.issuer.clone(), current]);
+}
+
+// ---- version --------------------------------------------------------------
+
+#[test]
+fn version_is_the_constant() {
+    let f = setup();
+    assert_eq!(f.ledger.version(), VERSION);
+    assert_eq!(f.ledger.version(), 2);
+}
+
+#[test]
 fn post_supply_stays_within_its_resource_budget() {
     let f = listed();
     assert_within_budget(
@@ -2509,6 +3181,9 @@ fn post_supply_stays_within_its_resource_budget() {
                 .post_supply(&f.poster, &f.sac, &UNIT, &990, &hash(&f.env, 1));
         },
     );
+    assert_eq!(f.ledger.get_report(&f.sac, &Tier::IssuerSigned), None);
+    assert_eq!(f.ledger.get_reports(&f.sac).len(), 0);
+    assert_eq!(f.ledger.coverage(&f.sac, &Tier::Transcribed), None);
 }
 
 #[test]
@@ -2534,6 +3209,59 @@ fn unpause_requires_the_admin() {
     let stranger = Address::generate(&f.env);
     authorise_only(&f, &[(&stranger, "unpause", ().into_val(&f.env))]);
     assert_eq!(f.ledger.try_unpause(), Err(Ok(auth_failure())));
+}
+
+#[test]
+fn pause_blocks_post_report_from_all_callers() {
+    let f = listed();
+    // Post supply and reserve so the asset has data, then pause.
+    let _seq = f.env.ledger().sequence();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+    f.ledger.pause();
+
+    // Admin cannot post after pause.
+    assert_eq!(
+        f.ledger
+            .try_post_reserve(&f.admin, &f.sac, &UNIT, &T0, &hash(&f.env, 1), &uri(&f.env)),
+        Err(Ok(LedgerError::Paused.into()))
+    );
+
+    // Reporter cannot post after pause.
+    assert_eq!(
+        f.ledger.try_post_reserve(
+            &f.auditor,
+            &f.sac,
+            &UNIT,
+            &T0,
+            &hash(&f.env, 1),
+            &uri(&f.env)
+        ),
+        Err(Ok(LedgerError::Paused.into()))
+    );
+
+    // Random address cannot post after pause.
+    let random = Address::generate(&f.env);
+    assert_eq!(
+        f.ledger
+            .try_post_reserve(&random, &f.sac, &UNIT, &T0, &hash(&f.env, 1), &uri(&f.env)),
+        Err(Ok(LedgerError::Paused.into()))
+    );
+
+    // is_covered returns Paused status.
+    assert_eq!(
+        f.ledger
+            .try_is_covered(&f.sac, &10_000, &86_400, &Tier::Transcribed),
+        Err(Ok(LedgerError::Paused.into()))
+    );
 }
 
 #[test]
@@ -2796,6 +3524,97 @@ fn enable_native_supply_requires_a_listed_asset() {
 }
 
 #[test]
+fn non_watcher_cannot_dispute() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0);
+    // f.auditor has Role::Auditor, not Watcher.
+    let res = f.ledger.try_dispute_report(&f.auditor, &f.sac, &T0);
+    assert_eq!(res, Err(Ok(LedgerError::NotAWatcher.into())));
+}
+
+#[test]
+fn duplicate_dispute_fails() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0);
+    let watcher = register_watcher(&f);
+    f.ledger.dispute_report(&watcher, &f.sac, &T0);
+    let res = f.ledger.try_dispute_report(&watcher, &f.sac, &T0);
+    assert_eq!(res, Err(Ok(LedgerError::AlreadyDisputed.into())));
+}
+
+#[test]
+fn admin_resolve_clears_the_dispute() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.auditor, 100 * UNIT, T0 - 60);
+    let watcher = register_watcher(&f);
+    f.ledger.dispute_report(&watcher, &f.sac, &(T0 - 60));
+
+    // Frozen.
+    assert_eq!(f.ledger.coverage(&f.sac, &Tier::AuditorSigned), None);
+
+    // Admin resolves early.
+    f.ledger.resolve_dispute(&f.sac, &(T0 - 60));
+    assert_eq!(f.ledger.get_dispute_status(&f.sac, &(T0 - 60)), None);
+    // Report counts again.
+    assert!(f.ledger.coverage(&f.sac, &Tier::AuditorSigned).is_some());
+}
+
+#[test]
+fn resolve_nonexistent_dispute_fails() {
+    let f = listed();
+    let res = f.ledger.try_resolve_dispute(&f.sac, &T0);
+    assert_eq!(res, Err(Ok(LedgerError::DisputeNotFound.into())));
+}
+
+#[test]
+fn dispute_on_unlisted_asset_fails() {
+    let f = setup();
+    let watcher = register_watcher(&f);
+    let res = f.ledger.try_dispute_report(&watcher, &f.sac, &T0);
+    assert_eq!(res, Err(Ok(LedgerError::AssetNotListed.into())));
+}
+
+#[test]
+fn set_and_get_dispute_hold() {
+    let f = setup();
+    assert_eq!(f.ledger.get_dispute_hold(), DEFAULT_DISPUTE_HOLD_LEDGERS);
+    f.ledger.set_dispute_hold(&500);
+    assert_eq!(f.ledger.get_dispute_hold(), 500);
+}
+
+#[test]
+fn custom_dispute_hold_is_applied() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.auditor, 100 * UNIT, T0);
+    let watcher = register_watcher(&f);
+    f.ledger.set_dispute_hold(&100);
+    f.ledger.dispute_report(&watcher, &f.sac, &T0);
+    let record = f.ledger.get_dispute_status(&f.sac, &T0).unwrap();
+    assert_eq!(record.hold_until_ledger, 1_000 + 100);
+}
+
+#[test]
+fn dispute_emits_event() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0);
+    let watcher = register_watcher(&f);
+    f.ledger.dispute_report(&watcher, &f.sac, &T0);
+    assert!(!f.env.events().all().events().is_empty());
+}
+
+#[test]
+fn resolve_emits_event() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0);
+    let watcher = register_watcher(&f);
+    f.ledger.dispute_report(&watcher, &f.sac, &T0);
+    f.ledger.resolve_dispute(&f.sac, &T0);
+    assert!(!f.env.events().all().events().is_empty());
+}
+
+#[test]
 fn post_report_stays_within_its_resource_budget() {
     let f = listed();
     f.ledger
@@ -2909,7 +3728,7 @@ fn batch_delist_removes_listed_assets_skips_unlisted_and_emits_events() {
         .env
         .register_stellar_asset_contract_v2(Address::generate(&f.env));
     let sac2 = issuer2.address();
-    f.ledger.list_asset(&sac2);
+    f.ledger.list_asset(&sac2, &None);
 
     let unlisted = Address::generate(&f.env);
 
@@ -3305,7 +4124,7 @@ fn get_all_latest_reports_keeps_a_report_whose_reporter_no_longer_counts() {
 fn get_all_latest_reports_pages_with_a_cursor() {
     let f = listed();
     let other = another_asset(&f);
-    f.ledger.list_asset(&other);
+    f.ledger.list_asset(&other, &None);
     supply(&f, 100 * UNIT);
     post(&f, &f.auditor, 100 * UNIT, T0 - 300);
     post(&f, &f.issuer, 100 * UNIT, T0 - 200);
@@ -3362,7 +4181,7 @@ fn get_all_latest_reports_caps_a_page_at_fifty() {
             .register_stellar_asset_contract_v2(Address::generate(&f.env));
         let sac = handle.address();
         let issuer = handle.issuer().address();
-        f.ledger.list_asset(&sac);
+        f.ledger.list_asset(&sac, &None);
         for (i, who) in auditors.iter().enumerate() {
             f.ledger.post_reserve(
                 who,
@@ -3452,6 +4271,204 @@ fn historical_coverage_bps_answers_a_past_ledger() {
     );
 }
 
+// ---- get_coverage_snapshot (#107) -----------------------------------------
+
+#[test]
+fn coverage_snapshot_matches_coverage_at_its_posting_ledger() {
+    let f = listed();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+
+    let snapshot = f.ledger.get_coverage_snapshot(&f.sac, &1_000).unwrap();
+    assert_eq!(snapshot.bps, 10_000);
+    assert_eq!(snapshot.supply, 100 * UNIT);
+    assert_eq!(snapshot.reserves, 100 * UNIT);
+    assert_eq!(snapshot.tier, Tier::IssuerSigned);
+    assert_eq!(snapshot.supply_ledger, 990);
+    assert_eq!(snapshot.supply_timestamp, T0);
+    assert_eq!(snapshot.report_as_of, T0);
+    // The same figures `coverage` reports now, since nothing has moved since.
+    assert_eq!(
+        f.ledger.coverage(&f.sac, &Tier::Transcribed),
+        Some(snapshot)
+    );
+}
+
+#[test]
+fn coverage_snapshot_is_none_before_the_figures_existed() {
+    let f = listed();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+
+    // Both figures landed at ledger 1_000, so nothing was on chain at 999.
+    assert_eq!(f.ledger.get_coverage_snapshot(&f.sac, &999), None);
+}
+
+#[test]
+fn coverage_snapshot_ignores_a_report_posted_later() {
+    let f = listed();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.env.ledger().set_sequence_number(1_010);
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+
+    // Supply was on chain at 1_005 but the only report was posted at 1_010.
+    assert_eq!(f.ledger.get_coverage_snapshot(&f.sac, &1_005), None);
+    assert!(f.ledger.get_coverage_snapshot(&f.sac, &1_010).is_some());
+}
+
+#[test]
+fn coverage_snapshot_is_none_without_a_supply_snapshot() {
+    let f = listed();
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+
+    assert_eq!(f.ledger.get_coverage_snapshot(&f.sac, &1_000), None);
+}
+
+#[test]
+fn coverage_snapshot_rejects_a_future_ledger() {
+    let f = listed();
+    assert_eq!(
+        f.ledger.try_get_coverage_snapshot(&f.sac, &1_001),
+        Err(Ok(LedgerError::FutureLedger.into()))
+    );
+}
+
+#[test]
+fn coverage_snapshot_follows_an_asset_alias() {
+    let f = listed();
+    let successor = second_sac(&f);
+    f.ledger.alias_asset(&f.sac, &successor);
+    f.ledger
+        .post_supply(&f.poster, &successor, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.auditor,
+        &successor,
+        &(50 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+
+    let snapshot = f.ledger.get_coverage_snapshot(&f.sac, &1_000).unwrap();
+    assert_eq!(snapshot.bps, 5_000);
+    assert_eq!(snapshot.tier, Tier::AuditorSigned);
+}
+
+#[test]
+fn coverage_snapshot_extends_no_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let f = listed();
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &990, &hash(&f.env, 1));
+    f.ledger.post_reserve(
+        &f.issuer,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &hash(&f.env, 2),
+        &uri(&f.env),
+    );
+
+    let key = DataKey::Supply(f.sac.clone());
+    let ttl = |f: &Fixture| {
+        f.env.as_contract(&f.ledger.address, || {
+            f.env.storage().persistent().get_ttl(&key)
+        })
+    };
+    // Move close enough to expiry that any read that extends TTL would.
+    let remaining = ttl(&f);
+    f.env
+        .ledger()
+        .set_sequence_number(f.env.ledger().sequence() + remaining - 10);
+    let before = ttl(&f);
+    assert!(before < PERSISTENT_THRESHOLD);
+
+    assert!(f.ledger.get_coverage_snapshot(&f.sac, &1_000).is_some());
+    assert_eq!(
+        ttl(&f),
+        before,
+        "get_coverage_snapshot must not extend TTLs"
+    );
+}
+
+// ---- configurable minimum doc_uri length (#128) ---------------------------
+
+#[test]
+fn min_doc_uri_len_defaults_to_ten() {
+    let f = listed();
+    assert_eq!(f.ledger.min_doc_uri_len(), DEFAULT_MIN_DOC_URI_LEN);
+    assert_eq!(f.ledger.min_doc_uri_len(), 10);
+}
+
+#[test]
+fn report_rejects_a_uri_shorter_than_the_default_minimum() {
+    let f = listed();
+    let res = f.ledger.try_post_reserve(
+        &f.auditor,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 1),
+        &String::from_str(&f.env, "ipfs://x"),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::UriTooShort.into())));
+}
+
+#[test]
+fn report_accepts_a_uri_at_the_minimum_length() {
+    let f = listed();
+    let exactly_ten = String::from_str(&f.env, "ipfs://abc");
+    assert_eq!(exactly_ten.len(), 10);
+    f.ledger.post_reserve(
+        &f.auditor,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 1),
+        &exactly_ten,
+    );
+
+    assert_eq!(
+        f.ledger
+            .get_report(&f.sac, &Tier::AuditorSigned)
+            .unwrap()
+            .doc_uri,
+        exactly_ten
+    );
+}
+
 #[test]
 fn historical_coverage_bps_counts_age_in_ledgers_inclusively() {
     let f = listed();
@@ -3506,6 +4523,517 @@ fn historical_coverage_bps_is_per_asset() {
     assert_eq!(
         f.ledger.historical_coverage_bps(&other, &u32::MAX, &1_000),
         None
+    );
+}
+
+// ---- the registry-level per-asset reporter cap (#109) --------------------
+
+#[test]
+fn a_new_reporter_is_refused_at_the_asset_cap() {
+    let f = listed();
+    f.registry.set_max_reporters(&2);
+    post(&f, &f.auditor, UNIT, T0 - 100);
+    post(&f, &f.transcriber, UNIT, T0 - 100);
+
+    // Two reporters are the whole cap; a third is refused.
+    let newcomer = add_reporter(&f, Role::Auditor);
+    let res = f.ledger.try_post_reserve(
+        &newcomer,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 5),
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::TooManyReportersPerAsset.into())));
+}
+
+#[test]
+fn the_asset_cap_counts_reporters_not_entries() {
+    let f = listed();
+    f.registry.set_max_reporters(&1);
+    post(&f, &f.transcriber, UNIT, T0 - 100);
+    // A role change starts a new entry at a new tier, but it is still the same
+    // reporter: the slot is theirs at both tiers.
+    f.registry.set_reporter(
+        &f.transcriber,
+        &Role::Auditor,
+        &String::from_str(&f.env, "promoted"),
+    );
+    let tier = post(&f, &f.transcriber, 2 * UNIT, T0 - 100);
+    assert_eq!(tier, Tier::AuditorSigned);
+}
+
+#[test]
+fn the_asset_cap_applies_to_the_issuer_too() {
+    let f = listed();
+    f.registry.set_max_reporters(&1);
+    post(&f, &f.issuer, UNIT, T0 - 100);
+
+    let newcomer = add_reporter(&f, Role::Auditor);
+    let res = f.ledger.try_post_reserve(
+        &newcomer,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 5),
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::TooManyReportersPerAsset.into())));
+}
+
+#[test]
+fn a_revoked_reporter_frees_its_slot_at_the_asset_cap() {
+    let f = listed();
+    f.registry.set_max_reporters(&1);
+    post(&f, &f.auditor, UNIT, T0 - 100);
+    f.registry.revoke(&f.auditor);
+
+    let newcomer = add_reporter(&f, Role::Auditor);
+    post(&f, &newcomer, UNIT, T0);
+
+    let reports = f.ledger.get_reports(&f.sac);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports.get(0).unwrap().reporter, newcomer);
+}
+
+#[test]
+fn the_asset_cap_is_per_asset() {
+    let f = listed();
+    f.registry.set_max_reporters(&1);
+    post(&f, &f.auditor, UNIT, T0 - 100);
+
+    let other = f
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
+    f.ledger.list_asset(&other, &None);
+    let second = add_reporter(&f, Role::Auditor);
+    f.ledger
+        .post_reserve(&second, &other, &UNIT, &T0, &hash(&f.env, 6), &uri(&f.env));
+    assert_eq!(f.ledger.get_reports(&other).len(), 1);
+}
+
+#[test]
+fn a_legacy_report_counts_toward_the_asset_cap() {
+    let f = listed();
+    f.registry.set_max_reporters(&1);
+    write_legacy(
+        &f,
+        &legacy_report(&f, &f.auditor, Tier::AuditorSigned, UNIT, T0 - 50),
+    );
+
+    let newcomer = add_reporter(&f, Role::Auditor);
+    let res = f.ledger.try_post_reserve(
+        &newcomer,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 5),
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::TooManyReportersPerAsset.into())));
+}
+
+#[test]
+fn the_default_cap_clears_the_most_reporters_the_tier_caps_allow() {
+    let f = listed();
+    let mut reporters = std::vec![f.auditor.clone(), f.transcriber.clone()];
+    for _ in 1..MAX_REPORTERS_PER_TIER {
+        reporters.push(add_reporter(&f, Role::Auditor));
+        reporters.push(add_reporter(&f, Role::Transcriber));
+    }
+    for (i, reporter) in reporters.iter().enumerate() {
+        post(&f, reporter, UNIT, T0 - 100 + i as u64);
+    }
+
+    // Four auditors and four transcribers: eight distinct reporters, and the
+    // tier caps allow at most twelve entries across the three tiers, both
+    // under the default cap of 20.
+    assert_eq!(
+        f.ledger.get_reports(&f.sac).len(),
+        2 * MAX_REPORTERS_PER_TIER,
+    );
+}
+
+#[test]
+fn admin_can_lower_the_minimum() {
+    let f = listed();
+    let eight = String::from_str(&f.env, "ipfs://x");
+    assert_eq!(eight.len(), 8);
+    let rejected =
+        f.ledger
+            .try_post_reserve(&f.auditor, &f.sac, &UNIT, &T0, &hash(&f.env, 1), &eight);
+    assert_eq!(rejected, Err(Ok(LedgerError::UriTooShort.into())));
+
+    f.ledger.set_min_doc_uri_len(&8);
+    assert_eq!(f.ledger.min_doc_uri_len(), 8);
+    f.ledger
+        .post_reserve(&f.auditor, &f.sac, &UNIT, &T0, &hash(&f.env, 2), &eight);
+    assert_eq!(
+        f.ledger
+            .get_report(&f.sac, &Tier::AuditorSigned)
+            .unwrap()
+            .doc_uri,
+        eight
+    );
+}
+
+#[test]
+fn a_full_tier_is_refused_before_the_asset_cap() {
+    let f = listed();
+    let mut auditors = std::vec![f.auditor.clone()];
+    for _ in 1..MAX_REPORTERS_PER_TIER {
+        auditors.push(add_reporter(&f, Role::Auditor));
+    }
+    for (i, auditor) in auditors.iter().enumerate() {
+        post(&f, auditor, UNIT, T0 - 100 + i as u64);
+    }
+
+    // The tier cap is tighter than the asset cap, so it is the one reported.
+    let one_too_many = add_reporter(&f, Role::Auditor);
+    let res = f.ledger.try_post_reserve(
+        &one_too_many,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 5),
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::TooManyReporters.into())));
+}
+
+#[test]
+fn a_batch_registered_reporter_still_hits_the_asset_cap() {
+    let f = listed();
+    f.registry.set_max_reporters(&1);
+    let first = Address::generate(&f.env);
+    let second = Address::generate(&f.env);
+    f.registry.batch_register(&Vec::from_array(
+        &f.env,
+        [
+            ReporterEntry {
+                reporter: first.clone(),
+                role: Role::Auditor,
+                name: String::from_str(&f.env, "first"),
+            },
+            ReporterEntry {
+                reporter: second.clone(),
+                role: Role::Auditor,
+                name: String::from_str(&f.env, "second"),
+            },
+        ],
+    ));
+    post(&f, &first, UNIT, T0 - 100);
+
+    let res =
+        f.ledger
+            .try_post_reserve(&second, &f.sac, &UNIT, &T0, &hash(&f.env, 5), &uri(&f.env));
+    assert_eq!(res, Err(Ok(LedgerError::TooManyReportersPerAsset.into())));
+}
+
+#[test]
+fn minimum_of_zero_still_rejects_an_empty_uri() {
+    let f = listed();
+    f.ledger.set_min_doc_uri_len(&0);
+    let res = f.ledger.try_post_reserve(
+        &f.auditor,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 1),
+        &String::from_str(&f.env, ""),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::InvalidUri.into())));
+}
+
+#[test]
+fn admin_can_raise_the_minimum() {
+    let f = listed();
+    f.ledger.set_min_doc_uri_len(&64);
+    let res = f.ledger.try_post_reserve(
+        &f.auditor,
+        &f.sac,
+        &UNIT,
+        &T0,
+        &hash(&f.env, 1),
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::UriTooShort.into())));
+}
+
+#[test]
+fn minimum_longer_than_the_uri_cap_is_rejected() {
+    let f = listed();
+    assert_eq!(
+        f.ledger.try_set_min_doc_uri_len(&(MAX_URI_LEN + 1)),
+        Err(Ok(LedgerError::InvalidUri.into()))
+    );
+    assert_eq!(f.ledger.min_doc_uri_len(), 10);
+}
+
+#[test]
+fn setting_the_minimum_requires_admin_auth() {
+    let f = listed();
+    f.env.mock_auths(&[]);
+    assert!(f.ledger.try_set_min_doc_uri_len(&5).is_err());
+    assert_eq!(f.ledger.min_doc_uri_len(), 10);
+}
+
+// ---- protocol version on stored reports ----------------------------------
+
+#[test]
+fn a_posted_report_carries_the_protocol_version() {
+    let f = listed();
+    post(&f, &f.auditor, 100 * UNIT, T0 - 10);
+    let report = f.ledger.get_report(&f.sac, &Tier::AuditorSigned).unwrap();
+    assert_eq!(report.protocol_version, PROTOCOL_VERSION);
+}
+
+/// Store `report` in the encoding used before `protocol_version` existed.
+fn write_unversioned(f: &Fixture, key: &DataKey, report: &ReserveReport) {
+    f.env.as_contract(&f.ledger.address, || {
+        let encoded: Val = report.into_val(&f.env);
+        let mut fields = Map::<Symbol, Val>::try_from_val(&f.env, &encoded).unwrap();
+        fields.remove(Symbol::new(&f.env, "protocol_version"));
+        f.env.storage().persistent().set(key, &fields);
+    });
+}
+
+#[test]
+fn an_unversioned_report_reads_as_version_zero() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    let mut old = legacy_report(&f, &f.auditor, Tier::AuditorSigned, 100 * UNIT, T0 - 50);
+    old.protocol_version = 0;
+    let key = DataKey::Report(f.sac.clone(), Tier::AuditorSigned);
+    write_unversioned(&f, &key, &old);
+
+    assert_eq!(
+        f.ledger.get_report(&f.sac, &Tier::AuditorSigned),
+        Some(old.clone())
+    );
+    assert!(f
+        .ledger
+        .is_covered(&f.sac, &10_000, &3_600, &Tier::AuditorSigned));
+
+    // The next post at the tier migrates the old entry, and stamps its own.
+    let second = Address::generate(&f.env);
+    f.registry
+        .set_reporter(&second, &Role::Auditor, &String::from_str(&f.env, "Second"));
+    post(&f, &second, 100 * UNIT, T0 - 10);
+    let reports = f.ledger.get_reports(&f.sac);
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.get(0), Some(old));
+    assert_eq!(reports.get(1).unwrap().protocol_version, PROTOCOL_VERSION);
+
+    // A reporter can replace their own unversioned entry.
+    post(&f, &f.auditor, 100 * UNIT, T0 - 5);
+    let replaced = f.ledger.get_reports(&f.sac).get(0).unwrap();
+    assert_eq!(replaced.protocol_version, PROTOCOL_VERSION);
+}
+
+// ---- reporter contribution -----------------------------------------------
+
+#[test]
+fn contribution_is_each_reporters_share_of_counting_reserves() {
+    let f = listed();
+    post(&f, &f.auditor, 75 * UNIT, T0 - 10);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(10_000)
+    );
+    post(&f, &f.transcriber, 25 * UNIT, T0 - 20);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(7_500)
+    );
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.transcriber),
+        Some(2_500)
+    );
+}
+
+#[test]
+fn contribution_rounds_down() {
+    let f = listed();
+    post(&f, &f.auditor, 1, T0 - 10);
+    post(&f, &f.transcriber, 2, T0 - 10);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(3_333)
+    );
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.transcriber),
+        Some(6_666)
+    );
+}
+
+#[test]
+fn contribution_is_none_when_no_share_is_defined() {
+    let f = listed();
+    let stranger = Address::generate(&f.env);
+    let share = |who: &Address| f.ledger.reporter_contribution_bps(&f.sac, who);
+    assert_eq!(share(&f.auditor), None);
+    // A zero figure is a real statement, but a share of zero is not.
+    post(&f, &f.auditor, 0, T0 - 10);
+    assert_eq!(share(&f.auditor), None);
+    post(&f, &f.transcriber, i128::MAX, T0 - 10);
+    assert_eq!(share(&f.auditor), Some(0));
+    assert_eq!(share(&f.transcriber), Some(10_000));
+    assert_eq!(share(&stranger), None);
+    // The total no longer fits in `i128`.
+    post(&f, &f.auditor, 1, T0 - 5);
+    assert_eq!(share(&f.transcriber), None);
+}
+
+#[test]
+fn contribution_ignores_revoked_reporters() {
+    let f = listed();
+    post(&f, &f.auditor, 50 * UNIT, T0 - 10);
+    post(&f, &f.transcriber, 50 * UNIT, T0 - 10);
+    f.registry.revoke(&f.transcriber);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(10_000)
+    );
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.transcriber),
+        None
+    );
+}
+
+#[test]
+fn contribution_counts_an_issuer_who_is_also_an_auditor_once() {
+    let f = listed();
+    // The issuer always posts at `IssuerSigned`, so write the second, older
+    // entry directly, as a legacy report at the auditor tier.
+    f.registry.set_reporter(
+        &f.issuer,
+        &Role::Auditor,
+        &String::from_str(&f.env, "Issuer"),
+    );
+    let older = legacy_report(&f, &f.issuer, Tier::AuditorSigned, 900 * UNIT, T0 - 50);
+    write_legacy(&f, &older);
+    post(&f, &f.issuer, 50 * UNIT, T0 - 10);
+    post(&f, &f.transcriber, 50 * UNIT, T0 - 10);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.issuer),
+        Some(5_000)
+    );
+}
+
+#[test]
+fn contribution_follows_an_alias() {
+    let f = listed();
+    post(&f, &f.auditor, 50 * UNIT, T0 - 10);
+    let old = f
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
+    f.ledger.list_asset(&old, &None);
+    f.ledger.alias_asset(&old, &f.sac);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&old, &f.auditor),
+        Some(10_000)
+    );
+}
+
+#[test]
+fn contribution_ignores_disputed_figures() {
+    let f = listed();
+    let watcher = Address::generate(&f.env);
+    f.registry.set_reporter(
+        &watcher,
+        &Role::Watcher,
+        &String::from_str(&f.env, "watcher"),
+    );
+    post(&f, &f.auditor, 50 * UNIT, T0 - 10);
+    post(&f, &f.transcriber, 50 * UNIT, T0 - 20);
+    f.ledger.dispute_report(&watcher, &f.sac, &(T0 - 20));
+    let share = |who: &Address| f.ledger.reporter_contribution_bps(&f.sac, who);
+    assert_eq!(share(&f.auditor), Some(10_000));
+    assert_eq!(share(&f.transcriber), None);
+
+    f.ledger.resolve_dispute(&f.sac, &(T0 - 20));
+    assert_eq!(share(&f.transcriber), Some(5_000));
+}
+
+#[test]
+fn report_page_returns_only_real_continuations() {
+    let f = listed();
+    one_report_per_tier(&f);
+    let (first, cursor) = f.ledger.report_page(&None, &2);
+    assert_eq!(first.len(), 2);
+    assert_eq!(cursor, Some((0, 2)));
+    let (last, end) = f.ledger.report_page(&cursor, &2);
+    assert_eq!(last.len(), 1);
+    assert_eq!(end, None);
+    assert!(!first.contains(last.get(0).unwrap()));
+    assert_eq!(f.ledger.report_page(&None, &0).1, None);
+    let past_end = f.ledger.report_page(&Some((u32::MAX, 0)), &1);
+    assert!(past_end.0.is_empty());
+    assert_eq!(past_end.1, None);
+}
+
+// ---- all-zero hash rejection (#23) ----------------------------------------
+
+#[test]
+fn post_supply_rejects_all_zero_breakdown_hash() {
+    let f = listed();
+    let zero_hash = BytesN::from_array(&f.env, &[0u8; 32]);
+    let res = f
+        .ledger
+        .try_post_supply(&f.poster, &f.sac, &(100 * UNIT), &1_000, &zero_hash);
+    assert_eq!(res, Err(Ok(LedgerError::InvalidHash.into())));
+    assert_eq!(f.ledger.get_supply(&f.sac), None);
+}
+
+#[test]
+fn post_reserve_rejects_all_zero_doc_hash() {
+    let f = listed();
+    let zero_hash = BytesN::from_array(&f.env, &[0u8; 32]);
+    let res = f.ledger.try_post_reserve(
+        &f.auditor,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &zero_hash,
+        &uri(&f.env),
+    );
+    assert_eq!(res, Err(Ok(LedgerError::InvalidHash.into())));
+    assert_eq!(f.ledger.get_report(&f.sac, &Tier::AuditorSigned), None);
+}
+
+#[test]
+fn non_zero_hashes_with_single_set_byte_are_accepted() {
+    let f = listed();
+    let mut bytes = [0u8; 32];
+    bytes[31] = 1;
+    let non_zero = BytesN::from_array(&f.env, &bytes);
+
+    f.ledger
+        .post_supply(&f.poster, &f.sac, &(100 * UNIT), &1_000, &non_zero);
+    assert_eq!(
+        f.ledger.get_supply(&f.sac).unwrap().breakdown_hash,
+        non_zero
+    );
+
+    let tier = f.ledger.post_reserve(
+        &f.auditor,
+        &f.sac,
+        &(100 * UNIT),
+        &T0,
+        &non_zero,
+        &uri(&f.env),
+    );
+    assert_eq!(tier, Tier::AuditorSigned);
+    assert_eq!(
+        f.ledger
+            .get_report(&f.sac, &Tier::AuditorSigned)
+            .unwrap()
+            .doc_hash,
+        non_zero
     );
 }
 
