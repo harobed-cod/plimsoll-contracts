@@ -635,7 +635,7 @@ when several apply the caller sees the first:
 - **Cause:** `entries` is empty.
 - **Remedy:** Pass at least one `ReserveEntry`.
 
-### 27 `CoverageAboveCeiling`
+### 33 `CoverageAboveCeiling`
 
 - **Raised by:** `post_reserve(reporter, sac, amount, as_of, doc_hash, doc_uri)`.
 - **Cause:** the posted reserves would give the asset more coverage than the

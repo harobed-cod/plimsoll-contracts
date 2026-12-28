@@ -106,6 +106,9 @@ enum DataKey {
     Registry,
     PendingUpgrade,
     TtlGrace,
+    /// Ceiling on the coverage a new report may claim, in basis points.
+    /// Absent means `DEFAULT_MAX_COVERAGE_BPS`.
+    MaxCoverageBps,
     Asset(Address),
     Supply(Address),
     /// v0.1 layout, one report per tier. Read until migrated, never written.
@@ -186,6 +189,7 @@ pub enum LedgerError {
     InvalidFeedKey = 30,
     RateLimited = 31,
     EmptyBatch = 32,
+    CoverageAboveCeiling = 33,
 }
 
 #[contractevent]
@@ -344,6 +348,12 @@ pub struct DisputeResolved {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TtlGraceUpdated {
     pub grace_ledgers: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxCoverageBpsUpdated {
+    pub max_coverage_bps: u32,
 }
 
 #[contractevent]
